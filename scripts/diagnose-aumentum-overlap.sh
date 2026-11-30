@@ -66,10 +66,16 @@ for f in "${files[@]}"; do
   echo "Shape: $upin ($status, parcel $pid, $m2 m²), box E $x0..$x1  N $y0..$y1"
 
   geometry=$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(",".join(sys.argv[1:5]), safe=""))' "$x0" "$y0" "$x1" "$y1")
-  q="$up/GISViewer/gis.gate/0/0/query?geometry=$geometry&geometryType=esriGeometryEnvelope&inSR=32632&spatialRel=esriSpatialRelIntersects&outFields=*&returnGeometry=true&outSR=32632&f=json"
-  if ! curl -fsS --noproxy '*' --http1.0 -m 30 ${outbound:+--interface "$outbound"} -H 'Accept: application/json' "$q" -o "$tmp/aum.json"; then
-    echo "Aumentum could not be asked (see the curl error above)."; continue
-  fi
+  # All of Aumentum's fields first; if refused, exactly the fields the server's check asks for.
+  ok=""
+  for fields in '*' 'UPIN,propertyNo'; do
+    q="$up/GISViewer/gis.gate/0/0/query?geometry=$geometry&geometryType=esriGeometryEnvelope&inSR=32632&spatialRel=esriSpatialRelIntersects&outFields=$fields&returnGeometry=true&outSR=32632&f=json"
+    code=$(curl -sS --noproxy '*' --http1.0 -m 30 ${outbound:+--interface "$outbound"} -H 'Accept: application/json' -o "$tmp/aum.json" -w '%{http_code}' "$q" || echo "000")
+    echo "GET ...query?...outFields=$fields -> HTTP $code"
+    if [ "$code" = 200 ]; then ok=1; break; fi
+    echo "  Aumentum's answer (first 400 characters):"; head -c 400 "$tmp/aum.json" 2>/dev/null | tr -d '\r' | sed 's/^/    /'; echo
+  done
+  [ -n "$ok" ] || { echo "Aumentum refused both requests. The server's own check gets the same answer: its 'Overlap with Aumentum' line is then a warning, not a failure."; continue; }
   # Aumentum's features -> one SQL VALUES row each (attributes as JSON, shape as GeoJSON).
   python3 -I - "$tmp/aum.json" "$tmp/aum.sql" <<'PY'
 import json, sys
