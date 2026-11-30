@@ -43,7 +43,7 @@ tcp() { # host port -> "open 12ms" / "FAILED: reason"
 http() { # url -> "HTTP 200 in 0.123 s" / "FAILED: ..."
   local r
   r=$(curl -sS --noproxy '*' -m 20 ${outbound:+--interface "$outbound"} -o /dev/null -w 'HTTP %{http_code} in %{time_total} s' "$1" 2>&1) || true
-  case "$r" in HTTP\ 000*|curl:*|"") echo "FAILED: ${r#curl: }" ;; *) echo "$r" ;; esac
+  case "$r" in HTTP\ 000*|curl:*|"") r=${r#curl: }; echo "FAILED: ${r%%$'\n'*}" ;; *) echo "$r" ;; esac
 }
 line() { printf '%-34s %-22s %s\n' "$1" "$2" "$3"; }
 

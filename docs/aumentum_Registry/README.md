@@ -19,6 +19,7 @@ Start with 01. The files are:
 12. [12 Web UI](12-web-ui.md): Web Access and the admin pages, with reconstructed images in `screens/web/` and real ones in `screens/real/web/`
 13. [13 Real capture guide](13-real-capture-guide.md): what to record on a Registry PC, so the real screens can replace the reconstructions
 14. [14 Exact workflows](14-workflows-exact.md): every process from Aumentum's own workflow definitions, with roles, every way out, real usage counts and the full route to a C of O
+15. [15 Resilience and recovery](15-resilience-and-recovery.md): what failed in the power cut of 20 Nov 2026 (lost file numbers, half-saved lodgements, licence places held by dead sessions), the requirements RS1–RS10 that stop it happening in the replica, and the recovery steps for the old system
 
 Images in `screens/web/` and `screens/workstation/` are drawn from the code. They are marked "not a real screenshot". Images in `screens/real/` are real screenshots, with field values blurred.
 Sources:
