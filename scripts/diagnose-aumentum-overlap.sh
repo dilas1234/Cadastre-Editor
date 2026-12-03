@@ -3,6 +3,7 @@
 # asks) hold around a file's correction, and which of them the correction overlaps.
 # Run on the server host (10.10.10.11):
 #   sudo bash scripts/diagnose-aumentum-overlap.sh PL43139 PL66796
+#   sudo bash scripts/diagnose-aumentum-overlap.sh WF-6956 PLS000136270   (a job, or a job's transaction)
 # For each file: the shape being corrected (its draft; with none, its live shape), then every
 # Aumentum parcel in its bounding box with all of Aumentum's attributes, its overlap with the
 # shape, whether that overlap counts (wider than editor.overlap_min_width_m, as at commit), whether
@@ -53,8 +54,26 @@ echo "Overlap width: $width m"
 for f in "${files[@]}"; do
   [[ "$f" =~ ^[A-Z0-9/_-]+$ ]] || { echo "bad file number: $f"; continue; }
   echo; echo "=================== $f ==================="
+  # A job (WF-1000658) or a transaction (PLS000136270): the job's draft being digitised or corrected.
+  job=""; jfile="$f"; row=""
+  if [[ "$f" =~ ^WF-([0-9]+)$ ]]; then job=${BASH_REMATCH[1]}
+  elif [[ "$f" =~ ^PLS[0-9]+$ ]]; then
+    job=$(sql -At -c "SELECT id FROM cadastre.wf_job_instance WHERE upper(btrim(lrs_transaction_number)) = '$f' ORDER BY (status IN (2, 8)) DESC, id DESC LIMIT 1")
+    [ -n "$job" ] || { echo "No job here for transaction $f"; continue; }
+  fi
+  if [ -n "$job" ]; then
+    jfile=$(sql -At -c "SELECT upper(COALESCE(NULLIF(btrim(l.property_number), ''), substring(j.name from '^Job-(.+)$'))) FROM cadastre.wf_job_instance j \
+                        LEFT JOIN cadastre.wf_job_linkage l ON l.wf_job_instance_id = j.id WHERE j.id = $job")
+    echo "Job WF-$job, file ${jfile:-unknown}"
+    row=$(sql -At -F '|' -c "
+      SELECT COALESCE(p.parcel_number, '(new, no UPIN yet)'), p.status, p.id, ST_XMin(p.geom), ST_YMin(p.geom), ST_XMax(p.geom), ST_YMax(p.geom), round(ST_Area(p.geom)::numeric, 2)
+      FROM cadastre.parcel p JOIN cadastre.wf_job_instance j ON j.cadastre_job_id = p.job_id
+      WHERE j.id = $job AND p.status = 'draft' ORDER BY p.updated_at DESC NULLS LAST LIMIT 1")
+    [ -n "$row" ] || echo "The job has no draft: checking the file's live shape instead."
+    [[ "$jfile" =~ ^[A-Z0-9/_-]+$ ]] && f="$jfile"
+  fi
   # The shape being corrected: the file's UPIN with a draft, else its live shape.
-  row=$(sql -At -F '|' -c "
+  [ -n "$row" ] || row=$(sql -At -F '|' -c "
     WITH u AS (SELECT DISTINCT upin FROM cadastre.parcel_attribute WHERE upper(property_number) = '$f' AND upin IS NOT NULL
                UNION SELECT p.parcel_number FROM cadastre.wf_job_instance j JOIN cadastre.parcel p ON p.job_id = j.cadastre_job_id
                       WHERE j.name = 'Job-$f' AND p.parcel_number IS NOT NULL)
@@ -109,6 +128,10 @@ SELECT a.n, COALESCE(NULLIF(a.upin, ''), '(no UPIN)') AS upin,
        round(ST_HausdorffDistance(a.g, me.geom)::numeric, 3) AS outline_diff_m,
        ST_Contains(a.g, ST_PointOnSurface(me.geom)) AS on_drop_point,
        EXISTS (SELECT 1 FROM cadastre.parcel p WHERE p.status = 'posted' AND p.parcel_number = NULLIF(a.upin, '')) AS live_here,
+       a.attrs::jsonb->>'propertyNo' AS aum_file,
+       upper(btrim(COALESCE(a.attrs::jsonb->>'propertyNo', ''))) = '$jfile' AS same_file,
+       COALESCE((SELECT string_agg(DISTINCT p.status, ',') FROM cadastre.parcel p WHERE p.parcel_number = NULLIF(a.upin, '')), 'absent') AS local_status,
+       (SELECT string_agg(DISTINCT x.property_number, ',') FROM cadastre.parcel_attribute x WHERE x.upin = NULLIF(a.upin, '')) AS local_file,
        a.attrs
 FROM a CROSS JOIN me
 ORDER BY counts DESC, overlap_m2 DESC;
@@ -117,6 +140,8 @@ SQL
   sql -f "$tmp/q.sql"
   echo "A row with counts = t and left_out_by_check = f is what refuses the commit (\"Overlap with Aumentum\")."
   echo "outline_diff_m near 0 with a different or empty UPIN = Aumentum holds this same plot under another UPIN / none."
+  echo "same_file = t: Aumentum's parcel belongs to this file (an earlier shape, or the plot digitised there already)."
+  echo "local_status absent / historic / archived while Aumentum has it live: the two copies differ."
 done
 } 2>&1 | tee "$out"
 echo

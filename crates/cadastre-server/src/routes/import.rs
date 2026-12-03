@@ -258,6 +258,9 @@ pub async fn import_into_job(
         if !outside.is_empty() {
             return Err(AppError::Conflict(format!("{} Outside it: {}.", crate::routes::wf::OUTSIDE_JOB_AREA, outside.join(", "))));
         }
+        if !survey.boundaries.is_empty() {
+            crate::routes::parcels::refuse_beside_correction(&state, job_id).await?;
+        }
     }
 
     let mut tx = state.pool.begin().await?;

@@ -134,7 +134,46 @@ fn list(u: &[String]) -> String {
 
 /// Aumentum's live parcels in an envelope (UTM 32N): UPIN (may be empty) and the shape as GeoJSON.
 /// `None`: the link is not configured; an error is a sentence for the officer.
-pub(crate) async fn aumentum_parcels(env: (f64, f64, f64, f64)) -> Option<Result<Vec<(String, String)>, String>> {
+/// One parcel from Aumentum's map: its UPIN (empty when it has none), its property (file) number
+/// (empty when none) and its shape as GeoJSON in EPSG:32632.
+#[derive(Debug, Clone)]
+pub(crate) struct AumentumParcel {
+    pub upin: String,
+    pub property_no: String,
+    pub geometry: String,
+}
+
+/// What an Aumentum parcel found on the land means for this check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AumentumHit {
+    /// The parcel this job corrects or replaces: not counted.
+    Own,
+    /// Another UPIN of the same file, in a job correcting that file: Aumentum's earlier shape of
+    /// this plot (archived and digitised again there). Not counted; reported as a warning.
+    OwnEarlier,
+    /// The same file, in a job digitising it anew: the plot is already digitised in Aumentum.
+    /// Counted, with the advice to correct it instead.
+    OwnFileAgain,
+    /// Another file's land.
+    Other,
+}
+
+/// Classify one Aumentum parcel against the job: `job_file` is the job's property (file) number,
+/// `mutated` the UPINs the job corrects or replaces, `correcting` whether the job corrects a parcel.
+pub(crate) fn classify_aumentum_hit(upin: &str, property_no: &str, job_file: Option<&str>, mutated: &[String], correcting: bool) -> AumentumHit {
+    let upin = upin.trim();
+    if !upin.is_empty() && mutated.iter().any(|m| m.trim().eq_ignore_ascii_case(upin)) {
+        return AumentumHit::Own;
+    }
+    let same_file = job_file.map(str::trim).filter(|f| !f.is_empty()).is_some_and(|f| f.eq_ignore_ascii_case(property_no.trim()));
+    match (same_file, correcting) {
+        (true, true) => AumentumHit::OwnEarlier,
+        (true, false) => AumentumHit::OwnFileAgain,
+        (false, _) => AumentumHit::Other,
+    }
+}
+
+pub(crate) async fn aumentum_parcels(env: (f64, f64, f64, f64)) -> Option<Result<Vec<AumentumParcel>, String>> {
     let geometry = format!("{},{},{},{}", env.0, env.1, env.2, env.3);
     let q = format!(
         "/GISViewer/gis.gate/0/0/query?geometry={}&geometryType=esriGeometryEnvelope&inSR=32632&spatialRel=esriSpatialRelIntersects&outFields=UPIN,propertyNo&returnGeometry=true&outSR=32632&f=json",
@@ -144,10 +183,11 @@ pub(crate) async fn aumentum_parcels(env: (f64, f64, f64, f64)) -> Option<Result
         Ok(body) => match serde_json::from_slice::<Value>(&body) {
             Err(_) => Err("Aumentum's answer could not be read.".into()),
             Ok(v) if v.get("error").is_some() => Err(format!("Aumentum refused the search: {}", v["error"])),
-            Ok(v) => Ok(v["features"].as_array().into_iter().flatten().filter(|f| f["geometry"]["rings"].is_array()).map(|f| (
-                f["attributes"]["UPIN"].as_str().unwrap_or("").trim().to_string(),
-                json!({ "type": "Polygon", "coordinates": f["geometry"]["rings"] }).to_string(),
-            )).collect()),
+            Ok(v) => Ok(v["features"].as_array().into_iter().flatten().filter(|f| f["geometry"]["rings"].is_array()).map(|f| AumentumParcel {
+                upin: f["attributes"]["UPIN"].as_str().unwrap_or("").trim().to_string(),
+                property_no: f["attributes"]["propertyNo"].as_str().unwrap_or("").trim().to_string(),
+                geometry: json!({ "type": "Polygon", "coordinates": f["geometry"]["rings"] }).to_string(),
+            }).collect()),
         },
     })
 }
@@ -304,27 +344,54 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
             Some(Err(e)) => item("aumentum", "Overlap with Aumentum", "warn", e, vec![]),
             Some(Ok(found)) => {
                     let mut hits: Vec<(String, f64)> = Vec::new();
-                    for (upin, other) in found {
-                        if !upin.is_empty() && mutated.contains(&upin) { continue; }
+                    let correcting = !corrected.is_empty();
+                    // Aumentum's earlier shapes of the plot being corrected, and this file digitised there already.
+                    let mut own_earlier: Vec<String> = Vec::new();
+                    let mut again: Vec<String> = Vec::new();
+                    for p in found {
+                        let class = classify_aumentum_hit(&p.upin, &p.property_no, property_number.as_deref(), &mutated, correcting);
+                        if class == AumentumHit::Own { continue; }
+                        let upin = p.upin;
                         let r = sqlx::query(&format!(
                             "SELECT ST_Area(ST_Intersection(o, {g})) AS a, ST_Contains(o, ST_SetSRID(ST_MakePoint($3, $4), 32632)) AS at_point, {} AS counts \
                              FROM (SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($2), 32632)) AS o) s", counts_sql("o", g, "$5")))
-                            .bind(&shape).bind(&other).bind(pe).bind(pn).bind(width).fetch_one(&mut *conn).await;
+                            .bind(&shape).bind(&p.geometry).bind(pe).bind(pn).bind(width).fetch_one(&mut *conn).await;
                         let Ok(r) = r else { continue };
                         let a: f64 = r.get::<Option<f64>, _>("a").unwrap_or(0.0);
                         let label = if upin.is_empty() { "an Aumentum parcel without UPIN".to_string() } else { upin.clone() };
-                        if r.get::<Option<bool>, _>("at_point").unwrap_or(false) && !aum_at_point.contains(&label) { aum_at_point.push(label.clone()); }
+                        let at_point = r.get::<Option<bool>, _>("at_point").unwrap_or(false);
                         let counts = r.get::<Option<bool>, _>("counts").unwrap_or(false);
+                        if class == AumentumHit::OwnEarlier {
+                            if (counts || at_point) && !own_earlier.contains(&label) { own_earlier.push(label); }
+                            continue;
+                        }
+                        if class == AumentumHit::OwnFileAgain && (counts || at_point) && !again.contains(&label) { again.push(label.clone()); }
+                        if at_point && !aum_at_point.contains(&label) { aum_at_point.push(label.clone()); }
                         if counts && !hits.iter().any(|h| h.0 == label) { hits.push((label, a)); }
                         else if !counts && a > MIN_OVERLAP_M2 && !aum_slivers.iter().any(|h: &(String, f64)| h.0 == label) { aum_slivers.push((label, a)); }
                     }
                     hits.sort_by(|a, b| b.1.total_cmp(&a.1));
                     aum_upins = hits.iter().map(|h| h.0.clone()).collect();
-                    if hits.is_empty() {
+                    // Which of them this Cadastre's copy does not hold as a live parcel (the two copies differ).
+                    let live_here: Vec<String> = sqlx::query_scalar("SELECT DISTINCT parcel_number FROM cadastre.parcel WHERE status = 'posted' AND parcel_number = ANY($1)")
+                        .bind(&aum_upins).fetch_all(&mut *conn).await?;
+                    let earlier_note = if own_earlier.is_empty() { String::new() } else {
+                        format!(" Aumentum still holds an earlier shape of this file: {} (not counted: this correction replaces the plot here; Aumentum's copy is not changed).", own_earlier.join(", "))
+                    };
+                    let again_note = if again.is_empty() { String::new() } else {
+                        format!(" {} {} this file ({}) already digitised in Aumentum: use Correct on it instead of digitising the plot again.",
+                            again.join(", "), if again.len() > 1 { "are" } else { "is" }, property_number.as_deref().unwrap_or("").trim())
+                    };
+                    if hits.is_empty() && own_earlier.is_empty() {
                         item("aumentum", "Overlap with Aumentum", "pass", format!("No parcel in Aumentum is overlapped.{}", sliver_note(&aum_slivers, width)), vec![])
+                    } else if hits.is_empty() {
+                        item("aumentum", "Overlap with Aumentum", "warn", format!("No other parcel in Aumentum is overlapped.{earlier_note}{}", sliver_note(&aum_slivers, width)), own_earlier.clone())
                     } else {
-                        let d = hits.iter().take(6).map(|(u, a)| format!("{u} ({a:.2} m²)")).collect::<Vec<_>>().join(", ");
-                        item("aumentum", "Overlap with Aumentum", "fail", format!("The parcel overlaps Aumentum's {d}."), aum_upins.clone())
+                        let d = hits.iter().take(6).map(|(u, a)| {
+                            let missing = u.starts_with("PL") && !live_here.contains(u);
+                            format!("{u} ({a:.2} m²{})", if missing { ", not in this Cadastre's copy" } else { "" })
+                        }).collect::<Vec<_>>().join(", ");
+                        item("aumentum", "Overlap with Aumentum", "fail", format!("The parcel overlaps Aumentum's {d}.{again_note}{earlier_note}"), aum_upins.clone())
                     }
             }
         }
@@ -599,4 +666,26 @@ pub async fn last_confirmation(State(state): State<AppState>, Path(id): Path<i32
         "SELECT payload FROM cadastre.audit_log WHERE entity = 'wf_job_instance' AND entity_id = $1 AND action = 'registry_confirmation' ORDER BY id DESC LIMIT 1")
         .bind(id.to_string()).fetch_optional(&state.pool).await?;
     v.map(Json).ok_or_else(|| AppError::NotFound(format!("no Registry confirmation for job {id} yet")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_aumentum_hit, AumentumHit};
+
+    #[test]
+    fn aumentum_hits_are_classified_against_the_job() {
+        let corrected = vec!["PL000000011883".to_string()];
+        // The parcel being corrected (any case, stray spaces): never counted.
+        assert_eq!(classify_aumentum_hit(" pl000000011883 ", "PL1", Some("PL1"), &corrected, true), AumentumHit::Own);
+        // Another UPIN of the same file while correcting it: Aumentum's earlier shape.
+        assert_eq!(classify_aumentum_hit("PL000000007054", " pl1 ", Some("PL1"), &corrected, true), AumentumHit::OwnEarlier);
+        // The same file in a new job: digitised there already.
+        assert_eq!(classify_aumentum_hit("PL000000001045", "PL2", Some("PL2"), &[], false), AumentumHit::OwnFileAgain);
+        // Another file, no file number, no job file, no UPIN: other land.
+        assert_eq!(classify_aumentum_hit("PL000000001234", "PL3", Some("PL2"), &[], false), AumentumHit::Other);
+        assert_eq!(classify_aumentum_hit("PL000000001234", "", Some("PL2"), &[], true), AumentumHit::Other);
+        assert_eq!(classify_aumentum_hit("PL000000001234", "PL2", None, &[], true), AumentumHit::Other);
+        assert_eq!(classify_aumentum_hit("PL000000001234", "PL2", Some("  "), &[], true), AumentumHit::Other);
+        assert_eq!(classify_aumentum_hit("", "", Some("PL2"), &corrected, true), AumentumHit::Other);
+    }
 }

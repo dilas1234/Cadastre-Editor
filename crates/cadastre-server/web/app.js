@@ -2839,7 +2839,9 @@ async function orthoUpdate() {
   if (!ring) { ortho.badge.className = "orthoBadge muted"; ortho.badge.textContent = "Sketch the parcel (or load the job area's points) to check the land."; m.getSource("ov").setData(empty()); return; }
   const seq = ++ortho.seq;
   let r;
-  try { r = await api("/api/v1/parcels/overlaps", { method: "POST", body: { vertices: ring, editing_id: edit.editingId || null } }); }
+  // In a correction job a new sketch is the corrected shape (Finish Sketch asks): leave the parcel's own shape out.
+  const editingId = edit.editingId || (edit.geomType === "polygon" ? correctionDraft()?.properties.id : null) || null;
+  try { r = await api("/api/v1/parcels/overlaps", { method: "POST", body: { vertices: ring, editing_id: editingId } }); }
   catch (e) { if (seq === ortho.seq) { ortho.badge.className = "orthoBadge muted"; ortho.badge.textContent = "The land could not be checked: " + e.message; } return; }
   if (seq !== ortho.seq || !m.getSource("ov")) return;
   m.getSource("ov").setData({ type: "FeatureCollection", features: r.overlaps.filter((o) => o.geometry).map((o) => ({ type: "Feature", geometry: o.geometry, properties: { upin: o.upin } })) });
@@ -2891,31 +2893,49 @@ async function commitWorkedJob() {
   if (!j) { try { j = (await api("/api/v1/wf/jobs/" + id)).job; } catch (e) { uiAlert(e.message); return; } }
   await wfFinishJob(j, { skipConfirm: true });
 }
-// The bounding box of a set of UTM vertices, expanded by `margin` metres, as a closed ring.
-function bboxRingUTM(verts, margin) {
-  let minE = Infinity, minN = Infinity, maxE = -Infinity, maxN = -Infinity;
-  for (const [e, n] of verts) { if (e < minE) minE = e; if (e > maxE) maxE = e; if (n < minN) minN = n; if (n > maxN) maxN = n; }
-  minE -= margin; minN -= margin; maxE += margin; maxN += margin;
-  return [[minE, minN], [maxE, minN], [maxE, maxN], [minE, maxN], [minE, minN]];
-}
-// Ensure the job being worked on has an open job area, deriving one from the sketch if needed. A
-// parcel under a workflow job must sit inside a job area; this keeps Finish Sketch from failing for
-// a missing or closed area, so digitizing flows straight through.
+// Ensure the job being worked on has an open job area that holds the sketch and every draft of the
+// job (the server makes it, reopens it or enlarges it). A parcel under a workflow job must sit inside
+// a job area; this keeps Finish Sketch from failing on the area, so digitizing flows straight
+// through. An area the editor made itself grows at once; one drawn or entered by hand only after
+// the officer agrees. A correction moved to its true place needs this: its copied draft is at the
+// old place, the sketch at the new one.
 async function ensureJobArea(utm) {
   if (!wf.editing || !wf.editing.job_instance_id) return true; // not a workflow job: no area rule
   const jid = wf.editing.job_instance_id;
+  const geometry = { type: "Polygon", coordinates: [[...utm, utm[0]]] };
+  const had = !!wf.editing.area;
   try {
-    if (!wf.editing.area) {
-      wf.editing = await api(`/api/v1/wf/jobs/${jid}/area`, { method: "PUT", body: { geometry: { type: "Polygon", coordinates: [bboxRingUTM(utm, 25)] } } });
-      wf.selEditing = wf.editing; showJobArea();
-      status("Job area created automatically from the parcel extent.");
-    } else if (wf.editing.area_status === "closed") {
-      wf.editing = await api(`/api/v1/wf/jobs/${jid}/area/reopen`, { method: "POST" });
-      wf.selEditing = wf.editing; showJobArea();
-      status("Job area reopened for editing.");
+    let r = await api(`/api/v1/wf/jobs/${jid}/area/cover`, { method: "POST", body: { geometry } });
+    if (r.needs_confirm) {
+      const ok = await uiConfirm("The sketch (or a draft parcel of this job) is outside the job area you drew or entered.\n\nExtend the job area to take it in?", { title: "Job Area", ok: "Extend job area", cancel: "Back to sketch" });
+      if (!ok) { status("The sketch is kept: move it inside the job area, or Finish Sketch again and extend the area."); return false; }
+      r = await api(`/api/v1/wf/jobs/${jid}/area/cover`, { method: "POST", body: { geometry, confirm: true } });
     }
+    wf.editing = r.editing; wf.selEditing = wf.editing;
+    if (r.changed) { showJobArea(); status(had ? "Job area enlarged to take in the sketch." : "Job area created automatically from the parcel extent."); }
     return true;
   } catch (e) { uiAlert("Could not prepare the job area: " + e.message); return false; }
+}
+// The draft a correction job is correcting: a draft carrying its UPIN that no mutation of the job
+// replaces. A new sketch in such a job becomes that draft's corrected shape, never a second parcel.
+function correctionDraft() {
+  if (!wf.editing || !state.job || state.draftsJob !== state.job.id) return null;
+  const replaced = new Set((wf.mutations || []).flatMap((m) => m.parents || []));
+  return state.drafts.features.find((f) => f.properties.parcel_number && !replaced.has(f.properties.parcel_number)) || null;
+}
+// A new sketch (drawn, pasted or loaded) in a correction job: ask to make it the corrected shape
+// of the parcel, so the checks leave out the parcel's own shape and Finish Sketch edits the copy.
+// Resolves false when the officer declines (the sketch is kept).
+async function attachSketchToCorrection() {
+  if (edit.editingId) return true;
+  const d = correctionDraft(); if (!d) return true;
+  const upin = d.properties.parcel_number;
+  const ok = await uiConfirm(`This job is correcting ${upin}.\n\nUse this sketch as the corrected shape of ${upin}? It keeps the same UPIN and its Registry link; the shape committed now stays on the map until you commit.`,
+    { title: "Correct", ok: `Use as ${upin}'s shape`, cancel: "Back to sketch" });
+  if (!ok) { status(`The sketch is kept. A job correcting ${upin} cannot take a second parcel: use the sketch as its shape, or Cancel Edit.`); return false; }
+  edit.editingId = d.properties.id; edit.editingJob = { id: state.job.id, reference: state.job.reference };
+  refreshSketchProps(); updateEditorButtons(); orthoSketchChanged();
+  return true;
 }
 async function saveSketchParcel() {
   if (!state.job) { uiAlert("Choose a Job Area first — a digitized parcel is saved as a draft under a job."); return; }
@@ -2923,6 +2943,7 @@ async function saveSketchParcel() {
     uiAlert(`This sketch edits a draft parcel of ${edit.editingJob.reference}, but ${state.job.reference} is selected.\nSelect ${edit.editingJob.reference} again (Job box, or Work On This Job) and Save Changes, or Cancel Edit to draw for ${state.job.reference}.`);
     return;
   }
+  if (!(await attachSketchToCorrection())) return;
   let utm = edit.verts.slice();
   // Verify Points: the digitiser checks every corner (beacon, coordinates) before anything is saved.
   if (!(await verifyPoints(utm))) { status("Back to the sketch: adjust the corners, then Finish Sketch again."); return; }
