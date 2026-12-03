@@ -114,12 +114,29 @@ echo; echo "===== 6. Verdict"
 for f in "${files[@]}"; do
   cur=$(awk -F'|' -v f="$f" 'NR>2 && toupper($1)==f && $7=="CURRENT"' "$tmp")
   n=$(printf '%s' "$cur" | grep -c . || true)
-  if [ "$n" = 0 ]; then
-    if grep -q "Registry not read" "$tmp"; then echo "$f: Registry not read, see section 1"; else echo "$f: NO current property with this refnum in the Registry"; fi
-    continue
+  if [ "$n" = 0 ] && grep -q "Registry not read" "$tmp"; then
+    # The Registry could not be read here: use the server's copy of its links (sync cache, section 4).
+    cur=$(pg -At -F'|' -c "SELECT refnum, registry_id, su_id, upin, to_char(seen_at, 'YYYY-MM-DD HH24:MI') FROM cadastre.registry_property WHERE upper(refnum) = '$f'")
+    n=$(printf '%s' "$cur" | grep -c . || true)
+    if [ "$n" = 0 ]; then echo "$f: not in the server's copy of the Registry links (read the Registry on .5 to be sure: likely NOT LINKED)"
+    else echo "$f: (Registry read from the server's link copy, last refreshed $(printf '%s' "$cur" | head -1 | cut -d'|' -f5))"; fi
+  elif [ "$n" = 0 ]; then
+    echo "$f: NO current property with this refnum in the Registry"; continue
   fi
+  # Another live UPIN under the same file: the plot digitised twice?
+  pg -At -F'|' -c "SELECT pa.upin, round(ST_Area(p.geom)::numeric, 2), COALESCE(pa.linkage_status, 0) FROM cadastre.parcel_attribute pa JOIN cadastre.parcel p ON p.parcel_number = pa.upin AND p.status = 'posted' WHERE upper(pa.property_number) = '$f' AND (pa.status = '0' OR pa.status IS NULL) ORDER BY 1" > "$tmp.live"
+  if [ "$(grep -c . "$tmp.live")" -gt 1 ]; then
+    list=$(awk -F'|' '{printf "%s%s (%s m2, %s)", s, $1, $2, ($3==1?"linked":"not linked"); s="; "}' "$tmp.live")
+    same=$(awk -F'|' '{n[$2]++; u[$2]=u[$2] (u[$2]?" and ":"") $1} END {for (a in n) if (n[a] > 1) printf "%s%s (%s m2)", (s++?"; ":""), u[a], a}' "$tmp.live")
+    if [ -n "$same" ]; then
+      echo "$f: WARNING the plot looks stored twice: $same have the same area. Check Geoprocessing > Duplicate Parcels and retire the unlinked one. All live parcels of the file: $list."
+    else
+      echo "$f: note: $(grep -c . "$tmp.live") live parcels under this file, all different areas: $list."
+    fi
+  fi
+  rm -f "$tmp.live"
   [ "$n" -gt 1 ] && echo "$f: WARNING $n current properties carry this refnum"
-  while IFS='|' read -r _ _ suid upin ldate _; do
+  [ -n "$cur" ] && while IFS='|' read -r _ _ suid upin ldate _; do
     if [ -z "$upin" ] || [ "$upin" = "NULL" ]; then echo "$f (suid $suid): NOT LINKED: the Registry property holds no UPIN"; continue; fi
     row=$(pg -At -F'|' -c "SELECT COALESCE(lrs_id,''), COALESCE(linkage_status::text,''), COALESCE(linkage_date::text,''), COALESCE(property_number,'') FROM cadastre.parcel_attribute WHERE upin = '$upin' ORDER BY (status = '0') DESC NULLS LAST, object_id DESC LIMIT 1")
     live=$(pg -At -c "SELECT count(*) FROM cadastre.parcel WHERE parcel_number = '$upin' AND status = 'posted'")
@@ -129,7 +146,7 @@ for f in "${files[@]}"; do
     [ -n "$row" ] && [ "$lrs" != "$suid" ] && problems+=("LRSID is '$lrs', Registry suid is '$suid'")
     [ -n "$row" ] && [ "$st" != "1" ] && problems+=("LinkageStatus is '${st:-empty}', not 1")
     [ -n "$row" ] && [ "${pn^^}" != "$f" ] && problems+=("PropertyNumber is '$pn'")
-    { [ "$ldate" = "NULL" ] || [ -z "$ldate" ]; } && problems+=("Registry link date (spatial_date1) is empty")
+    { [ "$ldate" = "NULL" ] || [ -z "$ldate" ]; } && [[ ! "$ldate" =~ ^[0-9]{4}- ]] && ! grep -q "Registry not read" "$tmp" && problems+=("Registry link date (spatial_date1) is empty")
     [ "$live" = 0 ] && problems+=("no live (posted) shape for $upin on .11")
     if [ ${#problems[@]} -eq 0 ]; then
       echo "$f (suid $suid): LINKED to $upin, both sides agree (Registry link date $ldate, Cadastre $cdate)"
