@@ -173,21 +173,39 @@ pub(crate) fn classify_aumentum_hit(upin: &str, property_no: &str, job_file: Opt
     }
 }
 
+/// Aumentum's parcel status (`Status`, `cadastre_import::status::ParcelStatus`): 3 Historic
+/// (replaced by newer parcels) and 4 Archived (taken out of use) are no longer on the land.
+/// Aumentum's map returns them too: PL54737's correction (3 Dec 2026) was refused for overlapping
+/// its own archived shapes PL000000011883 and PL000000007054.
+fn is_retired_status(status: &Value) -> bool {
+    let code = status.as_i64().or_else(|| status.as_str().and_then(|s| s.trim().parse().ok()));
+    matches!(code, Some(3) | Some(4))
+}
+
+/// The parcels of an answer from Aumentum's map that are still on the land (Pending or Active, or
+/// with no status given), with a polygon.
+pub(crate) fn live_aumentum_parcels(v: &Value) -> Vec<AumentumParcel> {
+    v["features"].as_array().into_iter().flatten()
+        .filter(|f| f["geometry"]["rings"].is_array() && !is_retired_status(&f["attributes"]["Status"]))
+        .map(|f| AumentumParcel {
+            upin: f["attributes"]["UPIN"].as_str().unwrap_or("").trim().to_string(),
+            property_no: f["attributes"]["propertyNo"].as_str().unwrap_or("").trim().to_string(),
+            geometry: json!({ "type": "Polygon", "coordinates": f["geometry"]["rings"] }).to_string(),
+        })
+        .collect()
+}
+
 pub(crate) async fn aumentum_parcels(env: (f64, f64, f64, f64)) -> Option<Result<Vec<AumentumParcel>, String>> {
     let geometry = format!("{},{},{},{}", env.0, env.1, env.2, env.3);
     let q = format!(
-        "/GISViewer/gis.gate/0/0/query?geometry={}&geometryType=esriGeometryEnvelope&inSR=32632&spatialRel=esriSpatialRelIntersects&outFields=UPIN,propertyNo&returnGeometry=true&outSR=32632&f=json",
+        "/GISViewer/gis.gate/0/0/query?geometry={}&geometryType=esriGeometryEnvelope&inSR=32632&spatialRel=esriSpatialRelIntersects&outFields=UPIN,propertyNo,Status&returnGeometry=true&outSR=32632&f=json",
         pct_encode(&geometry));
     Some(match aumentum_get(&q).await? {
         Err(e) => Err(format!("Aumentum's parcels could not be checked: {e}.")),
         Ok(body) => match serde_json::from_slice::<Value>(&body) {
             Err(_) => Err("Aumentum's answer could not be read.".into()),
             Ok(v) if v.get("error").is_some() => Err(format!("Aumentum refused the search: {}", v["error"])),
-            Ok(v) => Ok(v["features"].as_array().into_iter().flatten().filter(|f| f["geometry"]["rings"].is_array()).map(|f| AumentumParcel {
-                upin: f["attributes"]["UPIN"].as_str().unwrap_or("").trim().to_string(),
-                property_no: f["attributes"]["propertyNo"].as_str().unwrap_or("").trim().to_string(),
-                geometry: json!({ "type": "Polygon", "coordinates": f["geometry"]["rings"] }).to_string(),
-            }).collect()),
+            Ok(v) => Ok(live_aumentum_parcels(&v)),
         },
     })
 }
@@ -670,7 +688,21 @@ pub async fn last_confirmation(State(state): State<AppState>, Path(id): Path<i32
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_aumentum_hit, AumentumHit};
+    use super::{classify_aumentum_hit, live_aumentum_parcels, AumentumHit};
+
+    #[test]
+    fn historic_and_archived_aumentum_parcels_are_not_on_the_land() {
+        // As Aumentum's map answered for PL54737 on 3 Dec 2026 (Status 4 = archived, 2 = active).
+        let ring = serde_json::json!([[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 0.0]]]);
+        let f = |upin: &str, status: serde_json::Value| serde_json::json!({ "attributes": { "UPIN": upin, "propertyNo": "PL54737", "Status": status }, "geometry": { "rings": ring } });
+        let answer = serde_json::json!({ "features": [
+            f("PL000000011883", 4.into()), f("PL000000007054", "4".into()), f("PL000000000003", 3.into()),
+            f("PL000000013477", 2.into()), f("PL000000000001", 1.into()), f("PL000000000009", serde_json::Value::Null),
+            { "attributes": { "UPIN": "PL000000000010", "Status": 2 } },
+        ] });
+        let upins: Vec<String> = live_aumentum_parcels(&answer).into_iter().map(|p| p.upin).collect();
+        assert_eq!(upins, ["PL000000013477", "PL000000000001", "PL000000000009"], "active, pending and unknown stay; historic, archived and shapeless go");
+    }
 
     #[test]
     fn aumentum_hits_are_classified_against_the_job() {
