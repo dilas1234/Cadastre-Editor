@@ -7,7 +7,8 @@
 # For each file: the shape being corrected (its draft; with none, its live shape), then every
 # Aumentum parcel in its bounding box with all of Aumentum's attributes, its overlap with the
 # shape, whether that overlap counts (wider than editor.overlap_min_width_m, as at commit), whether
-# the system check leaves it out (its UPIN is the one being corrected), and how far its outline is
+# the system check leaves it out (the UPIN being corrected, retired in Aumentum, or another file's
+# parcel this Cadastre holds, whose shape here is checked instead), and how far its outline is
 # from the shape's (Hausdorff, m: near 0 = the same plot). The same GET request the server makes;
 # the database session is read-only. Output is printed and saved to aumentum-overlap-<files>-<time>.txt.
 set -euo pipefail
@@ -120,7 +121,10 @@ PY
     cat <<SQL
 a AS (SELECT n, upin, attrs, ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON(gj), 32632)) AS g FROM aum)
 SELECT a.n, COALESCE(NULLIF(a.upin, ''), '(no UPIN)') AS upin,
-       a.upin = '$upin' AS left_out_by_check,
+       (a.upin = '$upin'
+        OR COALESCE(a.attrs::jsonb->>'Status', '') IN ('3', '4')
+        OR (a.upin <> '' AND upper(btrim(COALESCE(a.attrs::jsonb->>'propertyNo', ''))) <> '$jfile'
+            AND EXISTS (SELECT 1 FROM cadastre.parcel p WHERE upper(p.parcel_number) = upper(a.upin) AND p.status IN ('posted', 'historic', 'archived')))) AS left_out_by_check,
        round(ST_Area(a.g)::numeric, 2) AS aum_m2,
        round(ST_Area(ST_Intersection(a.g, me.geom))::numeric, 3) AS overlap_m2,
        (ST_Area(ST_Intersection(a.g, me.geom)) > 0.01
@@ -139,6 +143,7 @@ SQL
   } > "$tmp/q.sql"
   sql -f "$tmp/q.sql"
   echo "A row with counts = t and left_out_by_check = f is what refuses the commit (\"Overlap with Aumentum\")."
+  echo "left_out_by_check = t: the UPIN being corrected, historic/archived in Aumentum, or another file's parcel this Cadastre holds (its shape here is checked instead)."
   echo "outline_diff_m near 0 with a different or empty UPIN = Aumentum holds this same plot under another UPIN / none."
   echo "same_file = t: Aumentum's parcel belongs to this file (an earlier shape, or the plot digitised there already)."
   echo "local_status absent / historic / archived while Aumentum has it live: the two copies differ."

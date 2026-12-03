@@ -19,6 +19,8 @@
 //! in the overlap checks, so one plot does not read as two neighbours.
 //!
 //! Parcels this job's mutations replace (split, merge, re-survey …) are not counted against it.
+//! An Aumentum parcel of another file that this Cadastre also holds is judged by this Cadastre's
+//! shape (in `fabric_overlap`), not Aumentum's: Aumentum's copy does not follow corrections made here.
 //! A source that cannot be reached is a warning, not a pass: the officer must say why to go on.
 
 use axum::extract::{Path, State};
@@ -154,13 +156,20 @@ pub(crate) enum AumentumHit {
     /// The same file, in a job digitising it anew: the plot is already digitised in Aumentum.
     /// Counted, with the advice to correct it instead.
     OwnFileAgain,
+    /// Another file's parcel that this Cadastre also holds (committed, historic or archived): this
+    /// Cadastre's shape is the one that counts, and the check against it is "Overlap with this
+    /// Cadastre". Aumentum's copy is not changed by commits here, so after a correction it keeps the
+    /// old shape: PL53326 (3 Dec 2026) was refused for 109.62 m² of PL54737's (PL000000013477)
+    /// shape from before its correction, though it only shares beacons with the corrected one.
+    HeldHere,
     /// Another file's land.
     Other,
 }
 
 /// Classify one Aumentum parcel against the job: `job_file` is the job's property (file) number,
-/// `mutated` the UPINs the job corrects or replaces, `correcting` whether the job corrects a parcel.
-pub(crate) fn classify_aumentum_hit(upin: &str, property_no: &str, job_file: Option<&str>, mutated: &[String], correcting: bool) -> AumentumHit {
+/// `mutated` the UPINs the job corrects or replaces, `correcting` whether the job corrects a parcel,
+/// `held_here` whether this Cadastre holds the UPIN (committed, historic or archived).
+pub(crate) fn classify_aumentum_hit(upin: &str, property_no: &str, job_file: Option<&str>, mutated: &[String], correcting: bool, held_here: bool) -> AumentumHit {
     let upin = upin.trim();
     if !upin.is_empty() && mutated.iter().any(|m| m.trim().eq_ignore_ascii_case(upin)) {
         return AumentumHit::Own;
@@ -169,6 +178,7 @@ pub(crate) fn classify_aumentum_hit(upin: &str, property_no: &str, job_file: Opt
     match (same_file, correcting) {
         (true, true) => AumentumHit::OwnEarlier,
         (true, false) => AumentumHit::OwnFileAgain,
+        (false, _) if held_here && !upin.is_empty() => AumentumHit::HeldHere,
         (false, _) => AumentumHit::Other,
     }
 }
@@ -366,8 +376,16 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
                     // Aumentum's earlier shapes of the plot being corrected, and this file digitised there already.
                     let mut own_earlier: Vec<String> = Vec::new();
                     let mut again: Vec<String> = Vec::new();
+                    // Aumentum parcels this Cadastre holds too: its own shape of them was checked above.
+                    let upins: Vec<String> = found.iter().map(|p| p.upin.trim().to_string()).filter(|u| !u.is_empty()).collect();
+                    let held: Vec<String> = sqlx::query_scalar(
+                        "SELECT DISTINCT upper(parcel_number) FROM cadastre.parcel WHERE upper(parcel_number) = ANY(SELECT upper(u) FROM unnest($1::text[]) u) \
+                           AND status IN ('posted', 'historic', 'archived')")
+                        .bind(&upins).fetch_all(&mut *conn).await?;
+                    let mut stale: Vec<String> = Vec::new();
                     for p in found {
-                        let class = classify_aumentum_hit(&p.upin, &p.property_no, property_number.as_deref(), &mutated, correcting);
+                        let held_here = held.contains(&p.upin.trim().to_uppercase());
+                        let class = classify_aumentum_hit(&p.upin, &p.property_no, property_number.as_deref(), &mutated, correcting, held_here);
                         if class == AumentumHit::Own { continue; }
                         let upin = p.upin;
                         let r = sqlx::query(&format!(
@@ -381,6 +399,10 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
                         let counts = r.get::<Option<bool>, _>("counts").unwrap_or(false);
                         if class == AumentumHit::OwnEarlier {
                             if (counts || at_point) && !own_earlier.contains(&label) { own_earlier.push(label); }
+                            continue;
+                        }
+                        if class == AumentumHit::HeldHere {
+                            if counts && !stale.contains(&label) { stale.push(label); }
                             continue;
                         }
                         if class == AumentumHit::OwnFileAgain && (counts || at_point) && !again.contains(&label) { again.push(label.clone()); }
@@ -400,16 +422,20 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
                         format!(" {} {} this file ({}) already digitised in Aumentum: use Correct on it instead of digitising the plot again.",
                             again.join(", "), if again.len() > 1 { "are" } else { "is" }, property_number.as_deref().unwrap_or("").trim())
                     };
+                    let stale_note = if stale.is_empty() { String::new() } else {
+                        format!(" Aumentum's shape of {} overlaps, but this Cadastre holds {} with a different shape (corrected here; Aumentum's copy is not changed), and that one is checked under \"Overlap with this Cadastre\".",
+                            stale.join(", "), if stale.len() > 1 { "them" } else { "it" })
+                    };
                     if hits.is_empty() && own_earlier.is_empty() {
-                        item("aumentum", "Overlap with Aumentum", "pass", format!("No parcel in Aumentum is overlapped.{}", sliver_note(&aum_slivers, width)), vec![])
+                        item("aumentum", "Overlap with Aumentum", "pass", format!("No parcel in Aumentum is overlapped.{stale_note}{}", sliver_note(&aum_slivers, width)), vec![])
                     } else if hits.is_empty() {
-                        item("aumentum", "Overlap with Aumentum", "warn", format!("No other parcel in Aumentum is overlapped.{earlier_note}{}", sliver_note(&aum_slivers, width)), own_earlier.clone())
+                        item("aumentum", "Overlap with Aumentum", "warn", format!("No other parcel in Aumentum is overlapped.{earlier_note}{stale_note}{}", sliver_note(&aum_slivers, width)), own_earlier.clone())
                     } else {
                         let d = hits.iter().take(6).map(|(u, a)| {
                             let missing = u.starts_with("PL") && !live_here.contains(u);
                             format!("{u} ({a:.2} m²{})", if missing { ", not in this Cadastre's copy" } else { "" })
                         }).collect::<Vec<_>>().join(", ");
-                        item("aumentum", "Overlap with Aumentum", "fail", format!("The parcel overlaps Aumentum's {d}.{again_note}{earlier_note}"), aum_upins.clone())
+                        item("aumentum", "Overlap with Aumentum", "fail", format!("The parcel overlaps Aumentum's {d}.{again_note}{earlier_note}{stale_note}"), aum_upins.clone())
                     }
             }
         }
@@ -708,16 +734,22 @@ mod tests {
     fn aumentum_hits_are_classified_against_the_job() {
         let corrected = vec!["PL000000011883".to_string()];
         // The parcel being corrected (any case, stray spaces): never counted.
-        assert_eq!(classify_aumentum_hit(" pl000000011883 ", "PL1", Some("PL1"), &corrected, true), AumentumHit::Own);
+        assert_eq!(classify_aumentum_hit(" pl000000011883 ", "PL1", Some("PL1"), &corrected, true, false), AumentumHit::Own);
         // Another UPIN of the same file while correcting it: Aumentum's earlier shape.
-        assert_eq!(classify_aumentum_hit("PL000000007054", " pl1 ", Some("PL1"), &corrected, true), AumentumHit::OwnEarlier);
+        assert_eq!(classify_aumentum_hit("PL000000007054", " pl1 ", Some("PL1"), &corrected, true, false), AumentumHit::OwnEarlier);
         // The same file in a new job: digitised there already.
-        assert_eq!(classify_aumentum_hit("PL000000001045", "PL2", Some("PL2"), &[], false), AumentumHit::OwnFileAgain);
+        assert_eq!(classify_aumentum_hit("PL000000001045", "PL2", Some("PL2"), &[], false, false), AumentumHit::OwnFileAgain);
         // Another file, no file number, no job file, no UPIN: other land.
-        assert_eq!(classify_aumentum_hit("PL000000001234", "PL3", Some("PL2"), &[], false), AumentumHit::Other);
-        assert_eq!(classify_aumentum_hit("PL000000001234", "", Some("PL2"), &[], true), AumentumHit::Other);
-        assert_eq!(classify_aumentum_hit("PL000000001234", "PL2", None, &[], true), AumentumHit::Other);
-        assert_eq!(classify_aumentum_hit("PL000000001234", "PL2", Some("  "), &[], true), AumentumHit::Other);
-        assert_eq!(classify_aumentum_hit("", "", Some("PL2"), &corrected, true), AumentumHit::Other);
+        assert_eq!(classify_aumentum_hit("PL000000001234", "PL3", Some("PL2"), &[], false, false), AumentumHit::Other);
+        assert_eq!(classify_aumentum_hit("PL000000001234", "", Some("PL2"), &[], true, false), AumentumHit::Other);
+        assert_eq!(classify_aumentum_hit("PL000000001234", "PL2", None, &[], true, false), AumentumHit::Other);
+        assert_eq!(classify_aumentum_hit("PL000000001234", "PL2", Some("  "), &[], true, false), AumentumHit::Other);
+        assert_eq!(classify_aumentum_hit("", "", Some("PL2"), &corrected, true, false), AumentumHit::Other);
+        // Another file's parcel this Cadastre holds: its shape here counts, not Aumentum's.
+        assert_eq!(classify_aumentum_hit("PL000000013477", "PL54737", Some("PL53326"), &[], false, true), AumentumHit::HeldHere);
+        assert_eq!(classify_aumentum_hit("", "", Some("PL53326"), &[], false, true), AumentumHit::Other);
+        // The file's own parcels keep their meaning, whether held here or not.
+        assert_eq!(classify_aumentum_hit("PL000000001045", "PL2", Some("PL2"), &[], false, true), AumentumHit::OwnFileAgain);
+        assert_eq!(classify_aumentum_hit(" pl000000011883 ", "PL1", Some("PL1"), &corrected, true, true), AumentumHit::Own);
     }
 }
