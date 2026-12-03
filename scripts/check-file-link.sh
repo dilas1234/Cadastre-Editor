@@ -149,7 +149,11 @@ for f in "${files[@]}"; do
     { [ "$ldate" = "NULL" ] || [ -z "$ldate" ]; } && [[ ! "$ldate" =~ ^[0-9]{4}- ]] && ! grep -q "Registry not read" "$tmp" && problems+=("Registry link date (spatial_date1) is empty")
     [ "$live" = 0 ] && problems+=("no live (posted) shape for $upin on .11")
     if [ ${#problems[@]} -eq 0 ]; then
-      echo "$f (suid $suid): LINKED to $upin, both sides agree (Registry link date $ldate, Cadastre $cdate)"
+      if grep -q "Registry not read" "$tmp"; then
+        echo "$f (suid $suid): LINKED to $upin, both sides agree (Cadastre link date $cdate; Registry side from the server's copy of $ldate)"
+      else
+        echo "$f (suid $suid): LINKED to $upin, both sides agree (Registry link date $ldate, Cadastre $cdate)"
+      fi
     else
       echo "$f (suid $suid): Registry holds $upin, but: $(IFS=';'; echo "${problems[*]}" | sed 's/;/; /g')"
     fi
