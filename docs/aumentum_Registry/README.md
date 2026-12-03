@@ -20,6 +20,7 @@ Start with 01. The files are:
 13. [13 Real capture guide](13-real-capture-guide.md): what to record on a Registry PC, so the real screens can replace the reconstructions
 14. [14 Exact workflows](14-workflows-exact.md): every process from Aumentum's own workflow definitions, with roles, every way out, real usage counts and the full route to a C of O
 15. [15 Resilience and recovery](15-resilience-and-recovery.md): what failed in the power cut of 20 Nov 2026 (lost file numbers, half-saved lodgements, licence places held by dead sessions), the requirements RS1–RS10 that stop it happening in the replica, and the recovery steps for the old system
+16. [16 Linking dashboard](16-linking-dashboard.md): what a file–parcel link is on each side, how links are made today and the rules they obey, and the design of a dashboard that checks, links, relinks and unlinks through the server instead of SQL by hand
 
 Images in `screens/web/` and `screens/workstation/` are drawn from the code. They are marked "not a real screenshot". Images in `screens/real/` are real screenshots, with field values blurred.
 Sources:
