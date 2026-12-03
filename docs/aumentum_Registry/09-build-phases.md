@@ -21,6 +21,8 @@ Order follows the volume in 04 §4. APRO, INSC, GRPM, APCO and APCA are 87 % of 
 | **R9** | Admin and reports | <ul><li>users, groups, permissions, sessions</li><li>dictionaries, settings, fee structures and rates, business calendar, form fields</li><li>the 8 reports (06 §2.5)</li><li>audit</li></ul> | R1 | The admin can run the office without the JBoss admin UI |
 | **R10** | Compatibility layer, parallel run, cut-over | <ul><li>`/lrs/api` subset (03 §9.1): Authentication, WS-Security, DomainModelService HQL reads, IntegrationService.SaveEntity, `/lrs/upload`, `?wsdl` + `Date` header</li><li>parallel run per transaction type on live LRS43, with the old Desktop on the old JBoss (D4)</li><li>switch `lr_setting` and the Cadastre's Registry URL</li><li>stop LRSAS last</li></ul> | All | Every type has moved; Cadastre and Metabase work with LRSAS stopped for 2 weeks; rollback plan tested |
 
+**Resilience** ([15](15-resilience-and-recovery.md) §3) is part of parity, not an upgrade. RS1–RS4, RS6–RS8 and RS10 are in R1's "done when"; RS1, RS3 and RS4 again in R4 (the lodgement wizard); RS3 in R5 (scans staged, linked in the save); RS5 in R3 and R9; RS6 and RS9 in R9; RS6, RS8 and RS10 in R10. Each phase's tests include the fault-injection tests listed against those requirements.
+
 ## Upgrades (after parity, each in `plagis_ext`, linked to `LRSAdmin` ids)
 
 | # | Upgrade | Links to |

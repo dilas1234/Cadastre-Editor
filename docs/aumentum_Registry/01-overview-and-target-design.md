@@ -76,6 +76,7 @@ flowchart LR
 | D6 | **Workstation technology** | One **browser app** for both Workstation and Web Access, with role-based views (like the Cadastre's VIEWS). Scanning goes through a small local scan agent on scanner PCs (TWAIN/WIA → upload) | Removes the WinForms/WSE3/DevExpress/LeadTools dependencies; officers keep the same pages and order (11 style guide) |
 | D7 | **Database driver** | The driver must speak **TLS 1.0** to SQL Server 2012, or the SQL Server must be patched for TLS 1.2 (PLAGIS ICT). On the Cadastre side this already needed `OPENSSL_CONF` with `MinProtocol=TLSv1` | Otherwise connections fail |
 | D8 | **Stack** | Your choice. Rust + Axum (like `cadastre-server`) suits the SOAP layer and re-use of `src/lrs.rs`; any stack works if it meets D1/D7 | Consistency with the Cadastre repo |
+| D9 | **Resilience** | Meet RS1–RS10 in [15](15-resilience-and-recovery.md): a number is issued in the same database transaction as its record; one save is one transaction; work in progress is an autosaved server-side draft; sessions expire unless kept alive; an append-only event log; a stuck-work dashboard; recovery done from admin tools, never by hand-written SQL | The power cut of 20 Nov 2026 lost file numbers PL69168 and PL69171, left lodgements half-saved, hid a complete file in an unassigned queue and filled every licence place with dead sessions (15 §1–2) |
 
 ## 5. Non-negotiable rules
 
@@ -94,7 +95,7 @@ flowchart LR
 - No indexes on `transaction_number`, `upin` or `refnum`. Adding them is an ICT decision (an index is not a structure change, but agree it with PLAGIS first).
 - Security findings for PLAGIS ICT:
   - the JBoss consoles still have the stock sample accounts;
-  - tickets never expire;
+  - tickets never expire (on 20 Nov 2026 the sessions of clients killed by a power cut filled every licence place, 15 §2 F4);
   - the last full backup was 2026-10-06, and the Cashier database was last backed up in 2017.
 
 ## 7. What a "replica" means here — scope
