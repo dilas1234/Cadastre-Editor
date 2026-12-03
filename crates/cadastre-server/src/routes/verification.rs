@@ -265,7 +265,7 @@ pub async fn adjoining(State(state): State<AppState>, user: AuthUser, Json(req):
         None => warnings.push("Aumentum's parcels could not be looked up: the Aumentum link is not configured on this server.".to_string()),
         Some(Err(e)) => warnings.push(e),
         Some(Ok(list)) => {
-            let new: Vec<(String, String)> = list.into_iter().filter(|(u, _)| u.is_empty() || !found.iter().any(|f| &f.0 == u)).collect();
+            let new: Vec<(String, String)> = list.into_iter().map(|h| (h.upin, h.geometry)).filter(|(u, _)| u.is_empty() || !found.iter().any(|f| &f.0 == u)).collect();
             // Known here, in whatever state (committed elsewhere, retired): this Cadastre's word goes.
             let upins: Vec<String> = new.iter().map(|n| n.0.clone()).filter(|u| !u.is_empty()).collect();
             let known: Vec<String> = sqlx::query_scalar("SELECT DISTINCT parcel_number FROM cadastre.parcel WHERE parcel_number = ANY($1) AND status IN ('posted', 'historic', 'archived')")

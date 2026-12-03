@@ -57,6 +57,7 @@ pub async fn create_job_parcel(
     user.require_role("editor")?;
 
     job_area_guard(&state, job_id, Some(&new.geometry)).await?;
+    refuse_beside_correction(&state, job_id).await?;
 
     let sql = format!(
         "INSERT INTO cadastre.parcel (job_id, geom, stated_area, computed_area, status) \
@@ -86,6 +87,24 @@ pub async fn create_job_parcel(
     }
 
     Ok((StatusCode::CREATED, Json(row_to_dto(&row)?)))
+}
+
+/// A job correcting a parcel (a draft carrying its UPIN, not a mutation) takes no second, new
+/// draft: committed beside the correction it would get a new UPIN and the same plot would be held
+/// twice. The new shape goes onto the correction's draft instead (the editor offers that).
+pub(crate) async fn refuse_beside_correction(state: &AppState, job_id: Uuid) -> ApiResult<()> {
+    let mut conn = state.pool.acquire().await?;
+    let wf: Option<i32> = sqlx::query_scalar("SELECT id FROM cadastre.wf_job_instance WHERE cadastre_job_id = $1").bind(job_id).fetch_optional(&mut *conn).await?;
+    let mutated = match wf {
+        Some(id) => crate::routes::mutations::pending_parents(&mut conn, id).await?,
+        None => Vec::new(),
+    };
+    let corrected = crate::routes::correction::correcting_upins(&mut conn, job_id, &mutated).await?;
+    if let Some(upin) = corrected.first() {
+        return Err(AppError::Conflict(format!(
+            "This job is correcting {upin}: save the sketch as {upin}'s corrected shape (edit its draft), not as a new parcel. A new parcel would get a new UPIN beside it.")));
+    }
+    Ok(())
 }
 
 /// Under an Aumentum job, edits follow its job area: the job must be open and have an open job

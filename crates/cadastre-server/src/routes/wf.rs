@@ -1056,6 +1056,108 @@ pub async fn put_area(State(state): State<AppState>, user: AuthUser, Path(id): P
     Ok(Json(editing_info(&state, id).await?))
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct WfAreaCoverBody {
+    /// The sketch about to be saved: a GeoJSON Polygon in UTM zone 32N (EPSG:32632) metres.
+    pub geometry: serde_json::Value,
+    /// Enlarge a job area that was drawn or entered by hand (asked first; see `needs_confirm`).
+    #[serde(default)]
+    pub confirm: bool,
+}
+#[derive(Serialize, ToSchema)]
+pub struct WfAreaCoverDto {
+    /// The job area was made, enlarged or reopened.
+    pub changed: bool,
+    /// Nothing was changed: the area was drawn or entered by hand and the sketch (or a draft) is
+    /// outside it. Ask the officer, then send again with `confirm`.
+    pub needs_confirm: bool,
+    pub editing: WfEditingDto,
+}
+
+/// How far (m) an area made from the parcels reaches past them, as the editor's first area.
+const AUTO_AREA_MARGIN_M: f64 = 25.0;
+
+/// Make sure the job area holds this sketch and every draft of the job, so Finish Sketch never
+/// fails on the area: none yet → made from them; closed → reopened; too small → enlarged to their
+/// extent plus 25 m. An area the editor made itself (an axis-aligned box) is enlarged at once; one
+/// drawn or entered by hand only with `confirm`. A correction moved to its true place is the usual
+/// case: the copied draft sits at the old place, the sketch at the new one.
+#[utoipa::path(post, path = "/api/v1/wf/jobs/{id}/area/cover", tag = "wf", request_body = WfAreaCoverBody, params(("id" = i32, Path, description = "Job instance id")),
+    responses((status = 200, body = WfAreaCoverDto), (status = 400, description = "Not a polygon in UTM zone 32N")))]
+pub async fn cover_area(State(state): State<AppState>, user: AuthUser, Path(id): Path<i32>, Json(body): Json<WfAreaCoverBody>) -> ApiResult<Json<WfAreaCoverDto>> {
+    let actor = resolve_actor(&state, &user).await?;
+    let sketch = body.geometry.to_string();
+    let mut tx = state.pool.begin().await?;
+    lock_open_job(&mut tx, id, &actor).await?;
+    let in_zone: Option<bool> = sqlx::query_scalar(
+        "SELECT ST_XMin(g) >= 100000 AND ST_XMax(g) <= 900000 AND ST_YMin(g) >= 0 AND ST_YMax(g) <= 9400000 \
+         FROM (SELECT ST_SetSRID(ST_GeomFromGeoJSON($1), 32632) AS g) x WHERE ST_GeometryType(g) = 'ST_Polygon'",
+    )
+    .bind(&sketch)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| AppError::BadRequest("the sketch must be a GeoJSON Polygon in UTM zone 32N".into()))?;
+    if in_zone != Some(true) {
+        return Err(AppError::BadRequest("the sketch must be a polygon in UTM zone 32N (EPSG:32632) metres".into()));
+    }
+    // The area as it is: open?, made by the editor (an axis-aligned box)?, and does it hold the
+    // sketch and every draft?
+    let area = sqlx::query(
+        "SELECT a.status = 'open' AS open, \
+                ST_NPoints(ST_ExteriorRing(a.geom)) = 5 AND abs(ST_Area(a.geom) - ST_Area(ST_Envelope(a.geom))) < 0.01 AS auto, \
+                ST_CoveredBy(ST_SetSRID(ST_GeomFromGeoJSON($2), 32632), ST_Buffer(a.geom, 0.01)) \
+                AND NOT EXISTS (SELECT 1 FROM cadastre.parcel p JOIN cadastre.wf_job_instance w ON w.cadastre_job_id = p.job_id \
+                                WHERE w.id = $1 AND p.status = 'draft' AND NOT ST_CoveredBy(p.geom, ST_Buffer(a.geom, 0.01))) AS holds \
+         FROM cadastre.job_area a WHERE a.wf_job_instance_id = $1",
+    )
+    .bind(id)
+    .bind(&sketch)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (open, auto, holds) = match &area {
+        Some(r) => (r.get::<bool, _>("open"), r.get::<bool, _>("auto"), r.get::<bool, _>("holds")),
+        None => (false, true, false),
+    };
+    if area.is_some() && holds {
+        if !open {
+            sqlx::query("UPDATE cadastre.job_area SET status = 'open', closed_at = NULL, updated_by = $2, updated_at = now() WHERE wf_job_instance_id = $1")
+                .bind(id).bind(&actor.label).execute(&mut *tx).await?;
+            audit::append(&mut tx, &actor.label, "wf_job_area_reopen", "wf_job_instance", Some(&id.to_string()), json!({ "why": "sketch" })).await?;
+            tx.commit().await?;
+        }
+        return Ok(Json(WfAreaCoverDto { changed: !open, needs_confirm: false, editing: editing_info(&state, id).await? }));
+    }
+    if area.is_some() && !auto && !body.confirm {
+        return Ok(Json(WfAreaCoverDto { changed: false, needs_confirm: true, editing: editing_info(&state, id).await? }));
+    }
+    // The new area: the extent of the old area, the sketch and every draft, plus the margin.
+    let grown: String = sqlx::query_scalar(&format!(
+        "SELECT ST_AsGeoJSON(ST_Expand(ST_Envelope(ST_Collect(g)), {AUTO_AREA_MARGIN_M})) FROM ( \
+            SELECT ST_SetSRID(ST_GeomFromGeoJSON($2), 32632) AS g \
+            UNION ALL SELECT geom FROM cadastre.job_area WHERE wf_job_instance_id = $1 \
+            UNION ALL SELECT p.geom FROM cadastre.parcel p JOIN cadastre.wf_job_instance w ON w.cadastre_job_id = p.job_id \
+                      WHERE w.id = $1 AND p.status = 'draft') s"))
+        .bind(id)
+        .bind(&sketch)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO cadastre.job_area (wf_job_instance_id, geom, status, created_by, updated_by) \
+         VALUES ($1, ST_SetSRID(ST_GeomFromGeoJSON($2), 32632), 'open', $3, $3) \
+         ON CONFLICT (wf_job_instance_id) DO UPDATE SET geom = EXCLUDED.geom, status = 'open', closed_at = NULL, updated_by = $3, updated_at = now()",
+    )
+    .bind(id)
+    .bind(&grown)
+    .bind(&actor.label)
+    .execute(&mut *tx)
+    .await?;
+    let action = if area.is_some() { "wf_job_area_grow" } else { "wf_job_area_save" };
+    audit::append(&mut tx, &actor.label, action, "wf_job_instance", Some(&id.to_string()), json!({
+        "geometry": serde_json::from_str::<serde_json::Value>(&grown).unwrap_or_default(), "auto": true, "confirmed": body.confirm })).await?;
+    tx.commit().await?;
+    Ok(Json(WfAreaCoverDto { changed: true, needs_confirm: false, editing: editing_info(&state, id).await? }))
+}
+
 /// Close (no more edits) or reopen the job area.
 #[utoipa::path(post, path = "/api/v1/wf/jobs/{id}/area/{action}", tag = "wf",
     params(("id" = i32, Path, description = "Job instance id"), ("action" = String, Path, description = "close | reopen")),

@@ -165,6 +165,7 @@ pub async fn import_feature_class(
     if !outside.is_empty() {
         return Err(AppError::Conflict(format!("{} Feature(s) outside it: FID {}.", crate::routes::wf::OUTSIDE_JOB_AREA, outside.join(", "))));
     }
+    crate::routes::parcels::refuse_beside_correction(&state, job_id).await?;
 
     let mut tx = state.pool.begin().await?;
     for (_, g) in &parcels {
