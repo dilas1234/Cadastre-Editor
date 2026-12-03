@@ -11,10 +11,57 @@
 # parcel this Cadastre holds, whose shape here is checked instead), and how far its outline is
 # from the shape's (Hausdorff, m: near 0 = the same plot). The same GET request the server makes;
 # the database session is read-only. Output is printed and saved to aumentum-overlap-<files>-<time>.txt.
+#
+# A sketch that was never saved (the system check refused it, so there is no draft): type its
+# corners from the survey plan into a file, one per line, Easting then Northing (UTM 32N metres),
+# beacon names allowed in front, and pass it with --coords (or --coords - to paste them, Ctrl+D):
+#   sudo bash scripts/diagnose-aumentum-overlap.sh --coords corners.txt PLS000075749
+#     C4117J 487938.326 1084775.373
+#     G4322J 487937.909 1084771.310   ...
+# The job or file after it is optional; with it, Aumentum parcels of that same file are marked.
+# The corners are also checked against this Cadastre's committed parcels ("Overlap with this Cadastre").
 set -euo pipefail
-[ $# -ge 1 ] || { echo "usage: $0 PL43139 [PL66796 ...]" >&2; exit 2; }
+usage="usage: $0 [--coords FILE|-] PL43139 [PL66796 ...]   (a file, a job WF-…, or a transaction PLS…)"
+coords_file=""
+if [ "${1:-}" = "--coords" ]; then
+  [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+  coords_file="$2"; shift 2
+fi
+[ $# -ge 1 ] || [ -n "$coords_file" ] || { echo "$usage" >&2; exit 2; }
 here="$(cd "$(dirname "$0")/.." && pwd)"
 command -v python3 >/dev/null || { echo "python3 is needed" >&2; exit 1; }
+
+# Typed corners -> WKT polygon, box and area (the last two numbers on each line are E and N).
+wkt=""
+if [ -n "$coords_file" ]; then
+  if [ "$coords_file" = "-" ]; then
+    [ -t 0 ] && echo "Paste the corners, one per line (Easting Northing), then Ctrl+D:" >&2
+    coords_text=$(cat)
+  else
+    [ -r "$coords_file" ] || { echo "Cannot read $coords_file" >&2; exit 1; }
+    coords_text=$(cat "$coords_file")
+  fi
+  shape_line=$(printf '%s\n' "$coords_text" | python3 -I -c '
+import re, sys
+pts = []
+for n, line in enumerate(sys.stdin, 1):
+    nums = re.findall(r"(?<![A-Za-z0-9.])-?\d+(?:\.\d+)?(?![A-Za-z0-9])", line.replace(",", " "))
+    if not nums: continue
+    if len(nums) < 2: sys.exit(f"line {n}: needs an Easting and a Northing: {line.strip()}")
+    e, nn = float(nums[-2]), float(nums[-1])
+    if not (100000 <= e <= 900000 and 0 <= nn <= 10000000):
+        sys.exit(f"line {n}: E {e}, N {nn} is not a UTM 32N position (Easting then Northing, metres)")
+    pts.append((e, nn))
+if len(pts) > 1 and pts[0] == pts[-1]: pts.pop()
+if len(pts) < 3: sys.exit("at least 3 corners are needed")
+ring = pts + [pts[0]]
+area = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, ring[1:]))) / 2
+xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+wkt = "POLYGON((" + ", ".join(f"{x!r} {y!r}" for x, y in ring) + "))"
+print(f"{len(pts)}|{min(xs)}|{min(ys)}|{max(xs)}|{max(ys)}|{area:.2f}|{wkt}")
+') || exit 1
+  IFS='|' read -r ncorners cx0 cy0 cx1 cy1 cm2 wkt <<<"$shape_line"
+fi
 command -v curl >/dev/null || { echo "curl is needed" >&2; exit 1; }
 
 # Settings: the service's env file first, then the repo's .env.
@@ -43,7 +90,8 @@ else
 fi
 
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-files=(); for f in "$@"; do files+=("$(echo "$f" | tr '[:lower:]' '[:upper:]')"); done
+files=(); [ $# -ge 1 ] || files=(SKETCH)
+for f in "$@"; do files+=("$(echo "$f" | tr '[:lower:]' '[:upper:]')"); done
 out="aumentum-overlap-$(IFS=-; echo "${files[*]}")-$(date +%Y%m%d-%H%M).txt"
 
 {
@@ -60,20 +108,21 @@ for f in "${files[@]}"; do
   if [[ "$f" =~ ^WF-([0-9]+)$ ]]; then job=${BASH_REMATCH[1]}
   elif [[ "$f" =~ ^PLS[0-9]+$ ]]; then
     job=$(sql -At -c "SELECT id FROM cadastre.wf_job_instance WHERE upper(btrim(lrs_transaction_number)) = '$f' ORDER BY (status IN (2, 8)) DESC, id DESC LIMIT 1")
-    [ -n "$job" ] || { echo "No job here for transaction $f"; continue; }
+    [ -n "$job" ] || { echo "No job here for transaction $f"; [ -n "$wkt" ] || continue; }
   fi
   if [ -n "$job" ]; then
     jfile=$(sql -At -c "SELECT upper(COALESCE(NULLIF(btrim(l.property_number), ''), substring(j.name from '^Job-(.+)$'))) FROM cadastre.wf_job_instance j \
                         LEFT JOIN cadastre.wf_job_linkage l ON l.wf_job_instance_id = j.id WHERE j.id = $job")
     echo "Job WF-$job, file ${jfile:-unknown}"
-    row=$(sql -At -F '|' -c "
+    [ -n "$wkt" ] || row=$(sql -At -F '|' -c "
       SELECT COALESCE(p.parcel_number, '(new, no UPIN yet)'), p.status, p.id, ST_XMin(p.geom), ST_YMin(p.geom), ST_XMax(p.geom), ST_YMax(p.geom), round(ST_Area(p.geom)::numeric, 2)
       FROM cadastre.parcel p JOIN cadastre.wf_job_instance j ON j.cadastre_job_id = p.job_id
       WHERE j.id = $job AND p.status = 'draft' ORDER BY p.updated_at DESC NULLS LAST LIMIT 1")
-    [ -n "$row" ] || echo "The job has no draft: checking the file's live shape instead."
+    [ -n "$row" ] || [ -n "$wkt" ] || echo "The job has no draft: checking the file's live shape instead."
     [[ "$jfile" =~ ^[A-Z0-9/_-]+$ ]] && f="$jfile"
   fi
-  # The shape being corrected: the file's UPIN with a draft, else its live shape.
+  # Typed corners, else the shape being corrected: the file's UPIN with a draft, else its live shape.
+  [ -z "$wkt" ] || row="(typed corners)|$ncorners corners|-|$cx0|$cy0|$cx1|$cy1|$cm2"
   [ -n "$row" ] || row=$(sql -At -F '|' -c "
     WITH u AS (SELECT DISTINCT upin FROM cadastre.parcel_attribute WHERE upper(property_number) = '$f' AND upin IS NOT NULL
                UNION SELECT p.parcel_number FROM cadastre.wf_job_instance j JOIN cadastre.parcel p ON p.job_id = j.cadastre_job_id
@@ -84,6 +133,21 @@ for f in "${files[@]}"; do
   [ -n "$row" ] || { echo "No draft or live shape found for $f"; continue; }
   IFS='|' read -r upin status pid x0 y0 x1 y1 m2 <<<"$row"
   echo "Shape: $upin ($status, parcel $pid, $m2 m²), box E $x0..$x1  N $y0..$y1"
+  if [ -n "$wkt" ]; then
+    me_sql="SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromText('$wkt'), 32632)) AS geom"
+    echo "Overlap with this Cadastre's committed parcels (what the system check's first line looks at):"
+    sql -c "WITH me AS ($me_sql)
+      SELECT p.parcel_number AS upin, round(ST_Area(ST_Intersection(p.geom, me.geom))::numeric, 3) AS overlap_m2,
+             (ST_Area(ST_Intersection(p.geom, me.geom)) > 0.01
+              AND NOT ST_IsEmpty(ST_Buffer(ST_CollectionExtract(ST_Intersection(p.geom, me.geom), 3), -($width) / 2.0))) AS counts,
+             ST_Contains(p.geom, ST_PointOnSurface(me.geom)) AS on_drop_point,
+             (SELECT string_agg(DISTINCT x.property_number, ',') FROM cadastre.parcel_attribute x WHERE x.upin = p.parcel_number) AS file
+      FROM cadastre.parcel p CROSS JOIN me
+      WHERE p.status = 'posted' AND p.geom && me.geom AND ST_Area(ST_Intersection(p.geom, me.geom)) > 0.01
+      ORDER BY overlap_m2 DESC"
+  else
+    me_sql="SELECT geom FROM cadastre.parcel WHERE id = '$pid'"
+  fi
 
   geometry=$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(",".join(sys.argv[1:5]), safe=""))' "$x0" "$y0" "$x1" "$y1")
   # All of Aumentum's fields first; if refused, exactly the fields the server's check asks for.
@@ -116,7 +180,7 @@ open(sys.argv[2], "w").write(",\n".join(rows))
 PY
   [ -s "$tmp/aum.sql" ] || continue
   {
-    echo "WITH me AS (SELECT geom FROM cadastre.parcel WHERE id = '$pid'),"
+    echo "WITH me AS ($me_sql),"
     echo "aum(n, upin, attrs, gj) AS (VALUES"; cat "$tmp/aum.sql"; echo "),"
     cat <<SQL
 a AS (SELECT n, upin, attrs, ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON(gj), 32632)) AS g FROM aum)
