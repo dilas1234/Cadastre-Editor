@@ -44,6 +44,7 @@ else
   echo "No psql with CADASTRE_DATABASE_URL and no running cadastre-db container." >&2; exit 1
 fi
 
+pg -At -c "SELECT 1" >/dev/null 2>&1 || { echo "Cannot reach the Cadastre database from $(hostname): run this on the server (10.10.10.11)." >&2; exit 1; }
 # --- Registry SQL (the server's login)
 sh=$(first CADASTRE_REGISTRY_SQL_HOST CADASTRE_LRS_SQL_HOST)
 sp=$(first CADASTRE_REGISTRY_SQL_PORT CADASTRE_LRS_SQL_PORT); sp=${sp:-1433}
@@ -76,7 +77,12 @@ reg "SELECT refnum, id, suid, upin, CONVERT(varchar(19), spatial_date1, 120) AS 
             CASE WHEN end_lifespan_version IS NULL THEN 'CURRENT' ELSE 'history' END AS version_state,
             version, begin_lifespan_version, end_lifespan_version, plan_number, lot_number, block_number, area
      FROM LRSAdmin.lr_spatial_unit WHERE refnum IN ($inlist)
-     ORDER BY refnum, CASE WHEN end_lifespan_version IS NULL THEN 0 ELSE 1 END, id DESC" | tee "$tmp"
+     ORDER BY refnum, CASE WHEN end_lifespan_version IS NULL THEN 0 ELSE 1 END, id DESC" 2>&1 | tee "$tmp"
+# sqlcmd that cannot log in (port firewalled, e.g. from .7) prints an error, not rows: without this
+# the verdict would read "NO current property" as if the Registry had been searched.
+if grep -qE '^Sqlcmd: Error|^Msg [0-9]+, Level' "$tmp"; then
+  echo "(Registry not read: sqlcmd could not query $sh:$sp, see the error above)" | tee -a "$tmp"
+fi
 
 echo; echo "===== 2. Cadastre (.11): attribute records of the file and of the UPINs the Registry holds for it"
 # UPINs from the Registry's current rows (column 4 of section 1), to look them up here as well.

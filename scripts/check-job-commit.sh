@@ -29,6 +29,7 @@ elif docker ps --format '{{.Names}}' 2>/dev/null | grep -qx cadastre-db; then
 else
   echo "No psql with CADASTRE_DATABASE_URL and no running cadastre-db container." >&2; exit 1
 fi
+pg -At -c "SELECT 1" >/dev/null 2>&1 || { echo "Cannot reach the Cadastre database from $(hostname): run this on the server (10.10.10.11)." >&2; exit 1; }
 
 arg=$(echo "$1" | tr '[:lower:]' '[:upper:]' | tr -d ' ')
 [[ "$arg" =~ ^[A-Z0-9/_-]+$ ]] || { echo "bad job, transaction or file: $1" >&2; exit 2; }
@@ -40,7 +41,38 @@ else
   job=$(pg -At -c "SELECT j.id FROM cadastre.wf_job_instance j LEFT JOIN cadastre.wf_job_linkage l ON l.wf_job_instance_id = j.id
                    WHERE upper(btrim(l.property_number)) = '$arg' OR j.name = 'Job-$arg' ORDER BY j.id DESC LIMIT 1")
 fi
-[ -n "$job" ] || { echo "No job found for $arg"; exit 1; }
+if [ -z "$job" ]; then
+  # A job opened from a Registry transaction may carry the file or transaction number only in its
+  # copy of the Registry's details (lrs_properties XML, parameters, comment): search every text
+  # field, as a whole number (PL4968 must not match PL49689).
+  hay="upper(concat_ws(' ', j.name, j.comment, j.parameters, j.lrs_key, j.lrs_transaction_number, j.lrs_properties, j.link_parcels_properties))"
+  re="(^|[^A-Z0-9])$arg([^0-9]|\$)"
+  found=$(pg -At -F' ' -c "SELECT j.id, COALESCE(s.label, j.status::text) FROM cadastre.wf_job_instance j
+                           LEFT JOIN cadastre.wf_job_status s ON s.code = j.status
+                           WHERE $hay ~ '$re' ORDER BY j.id DESC")
+  if [ -n "$found" ]; then
+    job=$(echo "$found" | head -1 | cut -d' ' -f1)
+    if [ "$(echo "$found" | wc -l)" -gt 1 ]; then
+      echo "Several jobs mention $arg in their Registry details (newest is checked below):"
+      echo "$found" | sed 's/^\([0-9]*\) /  WF-\1  /'
+    else
+      echo "$arg found in the Registry details of job WF-$job (not in its name or file link)."
+    fi
+  fi
+fi
+if [ -z "$job" ]; then
+  echo "No job found for $arg: not in any job's name, transaction, file link or Registry details."
+  echo
+  echo "Audit log entries mentioning $arg (a job that was deleted or cancelled leaves these):"
+  pg -P footer=off -c "SELECT a.created_at, a.actor, a.action, a.entity, a.entity_id, left(a.payload::text, 160) AS payload
+                       FROM cadastre.audit_log a
+                       WHERE upper(a.entity_id) ~ '$re' OR upper(a.payload::text) ~ '$re'
+                       ORDER BY a.id DESC LIMIT 20"
+  echo
+  echo "If this is empty, no job for $arg was ever opened in this Cadastre. Check the number exists in"
+  echo "the Registry (scripts/registry/find-file.sql in SSMS on .5), or search by the transaction (PLS...)."
+  exit 1
+fi
 out="job-commit-WF-$job-$(date +%Y%m%d-%H%M).txt"
 
 {
