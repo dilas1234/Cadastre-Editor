@@ -32,6 +32,10 @@ pub enum AppError {
     #[error("{0}")]
     UnprocessableEntity(String),
 
+    /// A service this request depends on is down or not ready (e.g. the Registry while it restarts).
+    #[error("{0}")]
+    ServiceUnavailable(String),
+
     /// A database error. The detail is logged, not returned to the client.
     #[error("database error")]
     Database(#[from] sqlx::Error),
@@ -50,6 +54,7 @@ impl AppError {
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
