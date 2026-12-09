@@ -38,7 +38,9 @@ function WaitState([string]$want, [int]$secs) {
   for ($i = 0; $i -lt $secs; $i += 5) { if ((Svc).State -eq $want) { return $true }; Start-Sleep 5 }
   return ((Svc).State -eq $want)
 }
-function Kill([object[]]$list, [string]$why) {
+# Not named Kill: on Windows PowerShell `kill` is an alias of Stop-Process, and aliases win over
+# functions (9 Dec 2026: the dry run called Stop-Process).
+function Free-Gsrvr([object[]]$list, [string]$why) {
   foreach ($g in $list) {
     Log ("  kill gsrvr PID {0} ({1}, started {2:yyyy-MM-dd HH:mm}) - {3}" -f $g.Pid, $g.Owner, $g.Start, $why)
     if (-not $DryRun) { & taskkill /f /pid $g.Pid 2>&1 | Out-Null }
@@ -99,19 +101,27 @@ $docsvr = @($gs | Where-Object { $_.Owner -eq 'docsvr' })
 if ($gs.Count -gt 0 -and $dead.Count -eq $gs.Count) {
   if ($gs.Count -lt $LastResort) { Log "  (no owner could be seen; nothing killed below $LastResort)" }
   $dead = @()
+  # Once a day, what netstat shows for the oldest gsrvr and for ArcSDE's port, to improve this.
+  $seen = Join-Path $LogDir ("arcsde-watchdog-netstat-{0}.txt" -f (Get-Date -Format 'yyyyMMdd'))
+  if (-not (Test-Path $seen)) {
+    $oldest = ($gs | Sort-Object Start | Select-Object -First 1).Pid
+    "gsrvr PIDs: $(($gs | ForEach-Object { $_.Pid }) -join ' ')`r`ndocsvr PID: $docsvrPid`r`n--- netstat -ano lines for the oldest gsrvr ($oldest), port 5151, and docsvr:" | Out-File $seen -Encoding UTF8
+    netstat -ano | Where-Object { $_ -match "\s$oldest\s*$" -or $_ -match ':5151\s' -or $_ -match "\s$docsvrPid\s*$" } | Out-File $seen -Append -Encoding UTF8
+    Log "  netstat details saved to $seen"
+  }
 }
 
 if ($gs.Count -ge $LastResort -and $dead.Count -eq 0 -and $docsvr.Count -eq 0) {
   Log "LAST RESORT: $($gs.Count) connections and no owner could be told apart; full reset."
-  Kill $gs 'last resort'
+  Free-Gsrvr $gs 'last resort'
   RestartService
 } elseif ($gs.Count -ge $Threshold) {
   Log "At $($gs.Count) (threshold $Threshold): freeing Aumentum's and dead connections; editors' are kept."
-  Kill ($docsvr + $dead) 'leaked'
+  Free-Gsrvr ($docsvr + $dead) 'leaked'
   RestartService
 } else {
   $old = @($dead | Where-Object { $_.Start -lt $cut })
-  if ($old.Count) { Log "Freeing $($old.Count) dead connection(s) older than $DeadMinutes min."; Kill $old 'client gone' }
+  if ($old.Count) { Log "Freeing $($old.Count) dead connection(s) older than $DeadMinutes min."; Free-Gsrvr $old 'client gone' }
 }
 
 Get-ChildItem $LogDir -Filter 'arcsde-watchdog-*.log' | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-90) } | Remove-Item -Force

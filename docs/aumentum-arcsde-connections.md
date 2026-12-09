@@ -15,8 +15,15 @@ and cannot be fixed inside it. The permanent fix is in three parts:
 
 1. **ArcSDE watchdog on .6** (section 2): every 10 minutes it frees only leaked connections, before
    they reach 64. Editors' connections are never touched. This is the part that keeps it fixed.
-2. **The Cadastre Editor on .11 holds one Aumentum session** and no longer signs in for its health
-   check (`crates/cadastre-server/src/aumentum.rs`, `probe`), so it adds nothing to the leak.
+2. **The Cadastre Editor on .11 holds one Aumentum session and keeps it alive.** The 9 Dec dry run
+   on .6 showed the 64 connections started 8 Dec at 11:02, 11:17, 11:32 … 16:47: every 15 minutes,
+   in step with .11's duplicate-UPIN watch (started 10:17:57). Aumentum drops a session idle for
+   under 15 minutes, so each watch run (and each commit after a quiet spell) signed in a new session,
+   and each new session cost a connection. Now the session is used every 4 minutes
+   (`keep_session_alive`, `CADASTRE_AUMENTUM_KEEPALIVE_SECS`), the health check never signs in,
+   and every new session is logged on .11: `grep -a "Aumentum: signed in" server.log` should show
+   about one per server start. More, with "the shared session failed (…)" before each, means the
+   keepalive interval is still too long.
 3. **TCP keepalive** (section 1), optional: the watchdog already frees connections whose program
    died. Keepalive alone would not stop the leak, since Aumentum's service is alive.
 
@@ -77,6 +84,11 @@ of every `gsrvr.exe` connection and sorts it:
 If it cannot see any owner at all, it kills nothing, unless the total reaches 60 (every lookup
 is about to fail): then the full reset (all `gsrvr.exe`, service restart).
 
+On 9 Dec 2026 the first dry run on .6 saw no owner for any of the 64 (all `dead`): either they
+really were abandoned, or netstat does not show the client this way. So far, then, the watchdog
+acts as a full reset at 60. Once a day while it cannot see owners it saves the raw netstat lines
+to `C:\Scripts\logs\arcsde-watchdog-netstat-YYYYMMDD.txt`, to improve the detection.
+
 Log: one line per run (`gsrvr 23 (docsvr 19, ArcMap 3, dead 1)`), plus every action, in
 `C:\Scripts\logs\arcsde-watchdog-YYYYMMDD.log`, kept 90 days.
 
@@ -98,5 +110,6 @@ Check: `schtasks /query /tn "ArcSDE watchdog" /v /fo list`. Remove:
 Notes:
 - A restart of `ILS MultiCadastre Server` is a few seconds without Aumentum lookups; the
   Cadastre Editor on .11 signs in afresh by itself.
-- Tested on 9 Dec 2026 against simulated connection lists only (PowerShell 7 in Docker); the
-  install dry run is its first look at the real machine.
+- Tested against simulated connection lists in PowerShell 7 (Docker), with Windows' `kill`
+  alias added: the first version called its function `Kill`, which Windows PowerShell runs as
+  `Stop-Process` (seen in the 9 Dec dry run on .6; nothing was stopped).

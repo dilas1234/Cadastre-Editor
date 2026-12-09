@@ -57,6 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parallel run with Aumentum: watch for UPINs Aumentum issued after this Cadastre gave them.
     if cadastre_server::aumentum::UpinCheck::configured() {
         tokio::spawn(cadastre_server::upin_watch::run(pool.clone()));
+        tokio::spawn(cadastre_server::aumentum::keep_session_alive());
     }
     let state = AppState { pool, config, jwks };
 
