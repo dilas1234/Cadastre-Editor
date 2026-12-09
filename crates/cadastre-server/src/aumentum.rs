@@ -24,6 +24,36 @@ pub struct UpinCheck {
 
 /// The shared session (url, cookie), signed in on first use and again when Aumentum drops it.
 static SESSION: tokio::sync::Mutex<Option<(String, String)>> = tokio::sync::Mutex::const_new(None);
+/// Sessions signed in since this server started (logged with each one).
+static SESSIONS_SIGNED_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How often the shared session is used while nothing else uses it (`CADASTRE_AUMENTUM_KEEPALIVE_SECS`).
+/// Aumentum drops a session idle for less than 15 minutes: on 8 Dec 2026 the duplicate-UPIN watch
+/// (every 15 min) signed in afresh on every run, and each new session cost an ArcSDE connection
+/// that was never given back (one `gsrvr.exe` at :02, :17, :32, :47 until all 64 were used).
+const KEEPALIVE_SECS: u64 = 240;
+
+/// Keep the shared session from going idle: every `KEEPALIVE_SECS`, ask Aumentum again about the
+/// last UPIN asked, on the same session. It never signs in by itself (no session, nothing to
+/// keep); a session it finds dropped is forgotten, so the next real use signs in, and logged, which
+/// says the interval is too long for Aumentum. A success clears a stale warning (`note_lookup`).
+pub async fn keep_session_alive() {
+    let secs = std::env::var("CADASTRE_AUMENTUM_KEEPALIVE_SECS").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(KEEPALIVE_SECS).max(30);
+    tracing::info!("Aumentum: the shared session is kept alive every {secs}s");
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some((url, cookie)) = SESSION.lock().await.clone() else { continue };
+        let Some(upin) = LAST_LOOKUP.lock().ok().and_then(|l| l.as_ref().map(|(_, u, _)| u.clone())) else { continue };
+        let check = UpinCheck { url, cookie };
+        match check.ask(&upin).await {
+            Ok(_) => note_lookup(&upin, Ok(())),
+            Err(f) if fresh_session_may_help(&f) => check.forget(&f).await,
+            Err(_) => {} // Aumentum itself is failing: the real lookups and the recheck report that.
+        }
+    }
+}
 
 /// Whether a fresh session may get an answer the kept one did not: Aumentum's fault for a session
 /// it no longer knows (expired, or the service restarted), and "Object reference not set", which
@@ -188,7 +218,7 @@ async fn recheck(upin: String) {
     let Ok(Some(check)) = UpinCheck::shared().await else { return };
     let answer = match check.ask(&upin).await {
         Err(f) if fresh_session_may_help(&f) => {
-            check.forget().await;
+            check.forget(&f).await;
             match UpinCheck::shared().await {
                 Ok(Some(again)) => again.ask(&upin).await,
                 _ => return,
@@ -275,6 +305,12 @@ impl UpinCheck {
             return Ok(Some(Self { url: u.clone(), cookie: cookie.clone() }));
         }
         let fresh = Self::sign_in().await?;
+        if fresh.is_some() {
+            // Each new session costs Aumentum an ArcSDE connection it never gives back: there
+            // should be about one of these per server start. More means sessions are being lost.
+            let n = SESSIONS_SIGNED_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            tracing::info!("Aumentum: signed in a new shared session (#{n} since this server started)");
+        }
         *session = fresh.as_ref().map(|c| (c.url.clone(), c.cookie.clone()));
         Ok(fresh)
     }
@@ -285,7 +321,7 @@ impl UpinCheck {
     pub async fn issued(&self, upin: &str) -> Result<bool, String> {
         match self.lookup(upin).await {
             Err(f) if fresh_session_may_help(&f) => {
-                self.forget().await;
+                self.forget(&f).await;
                 let again = Self::shared().await.map_err(|f| f.message)?.ok_or("the Aumentum UPIN check is not configured")?;
                 again.lookup(upin).await.map_err(|f| f.message)
             }
@@ -294,9 +330,10 @@ impl UpinCheck {
     }
 
     /// Drop this session as the shared one (if it still is), so the next use signs in afresh.
-    async fn forget(&self) {
+    async fn forget(&self, why: &Failure) {
         let mut session = SESSION.lock().await;
         if session.as_ref().is_some_and(|(_, c)| *c == self.cookie) {
+            tracing::warn!("Aumentum: the shared session failed ({}); signing in a new one", why.detail.as_deref().unwrap_or(why.stage));
             *session = None;
         }
     }
