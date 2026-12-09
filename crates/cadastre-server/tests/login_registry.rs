@@ -180,11 +180,17 @@ async fn registry_users_sign_in_and_local_staff_still_can() {
     assert_eq!((st, v["must_change"].clone()), (StatusCode::OK, json!(true)));
     std::env::set_var("CADASTRE_REGISTRY_URL", "http://127.0.0.1:1/lrs/api/");
     assert_eq!(sign_in(&app, &code, temp, "reporting").await.0, StatusCode::OK, "the Registry being down does not stop local staff");
-    assert_eq!(sign_in(&app, "scan1", "RegPass1", "titledeed").await.0, StatusCode::UNAUTHORIZED, "nor does it let anyone else in");
+    let failures = || async { sqlx::query_scalar::<_, i32>("SELECT failed_count FROM cadastre.login_throttle WHERE login = 'scan1'").fetch_optional(&pool).await.unwrap().unwrap_or(0) };
+    let before = failures().await;
+    let (st, v, c, _) = sign_in(&app, "scan1", "RegPass1", "titledeed").await;
+    assert_eq!((st, c), (StatusCode::SERVICE_UNAVAILABLE, None), "nor does it let anyone else in: {v}");
+    assert!(v["message"].as_str().is_some_and(|m| m.contains("could not be checked") && m.contains("not answering")), "and it says so, not 'Incorrect': {v}");
+    assert_eq!(failures().await, before, "a Registry that cannot answer does not count towards the lockout");
     std::env::set_var("CADASTRE_REGISTRY_URL", &base);
 
-    // Five wrong passwords lock a Registry login too, even for the right password.
-    for _ in 0..3 {
+    // Five wrong passwords lock a Registry login too, even for the right password (one was
+    // counted above, before the Registry went down; the Registry being down counted none).
+    for _ in 0..4 {
         assert_eq!(sign_in(&app, "scan1", "wrong", "titledeed").await.0, StatusCode::UNAUTHORIZED);
     }
     assert_eq!(sign_in(&app, "scan1", "RegPass1", "titledeed").await.0, StatusCode::FORBIDDEN);

@@ -117,22 +117,59 @@ pub struct LoginRequest {
     pub remember: bool,
 }
 
-/// The Registry's answer for a login: it accepted the password, and these are its groups.
-async fn registry_sign_in(login: &str, password: &str) -> Option<Vec<String>> {
+/// The Registry's answer for a login.
+enum RegistryCheck {
+    /// It accepted the password; these are the user's groups.
+    Accepted(Vec<String>),
+    /// It refused the password, or is not asked (not configured, guest, empty password).
+    Refused,
+    /// It could not check the password; why, in words for the sign-in page.
+    Unavailable(String),
+}
+
+/// Whether a failed Registry sign-in means the Registry could not check the password (and why),
+/// rather than that it refused it. A refusal is a SOAP fault, always HTTP 500 ("Logon failure: …");
+/// anything else is the Registry being down, starting up (Tomcat answers 404/503 before the
+/// application is deployed) or out of licence places.
+fn registry_unavailable(e: &LrsError) -> Option<String> {
+    match e {
+        LrsError::Fault(m) => {
+            let l = m.to_lowercase();
+            if l.contains("exceeded the number") {
+                Some("the Registry has no free licence places (too many users are signed in)".into())
+            } else if !l.contains(" http 500:") {
+                Some("the Registry is not ready (it may be restarting)".into())
+            } else {
+                None
+            }
+        }
+        LrsError::Http(_) => Some("the Registry is not answering (it may be restarting)".into()),
+        LrsError::NoTicket | LrsError::Parse(_) => Some("the Registry gave an unexpected answer".into()),
+    }
+}
+
+async fn registry_sign_in(login: &str, password: &str) -> RegistryCheck {
     // Alfresco's guest needs no real password, and an empty password proves nothing.
     if password.is_empty() || login.eq_ignore_ascii_case("guest") {
-        return None;
+        return RegistryCheck::Refused;
     }
-    let service = LrsConfig::from_env()?;
+    let Some(service) = LrsConfig::from_env() else { return RegistryCheck::Refused };
     let own = LrsConfig { user: login.to_string(), password: password.to_string(), ..service.clone() };
     match Session::sign_in(&own).await {
         Ok(s) => s.end().await,
-        // A refusal, or the Registry cannot be reached: local accounts can still sign in.
+        // Local accounts can still sign in either way. The Registry's own words go to the log:
+        // a down Registry used to look exactly like a wrong password (9 Dec 2026).
         Err(e) => {
-            if !matches!(e, LrsError::Fault(_)) {
-                tracing::warn!("sign-in could not ask the Registry: {e}");
-            }
-            return None;
+            return match registry_unavailable(&e) {
+                Some(why) => {
+                    tracing::warn!("sign-in of {login}: the Registry could not check the password: {e}");
+                    RegistryCheck::Unavailable(why)
+                }
+                None => {
+                    tracing::info!("sign-in of {login}: the Registry refused: {e}");
+                    RegistryCheck::Refused
+                }
+            };
         }
     }
     // Groups through the server's account. Unreadable groups give no access beyond reporting.
@@ -144,7 +181,7 @@ async fn registry_sign_in(login: &str, password: &str) -> Option<Vec<String>> {
         }
         Err(e) => Err(e),
     };
-    Some(groups.unwrap_or_else(|e| {
+    RegistryCheck::Accepted(groups.unwrap_or_else(|e| {
         tracing::warn!("sign-in could not read the Registry groups of {login}: {e}");
         Vec::new()
     }))
@@ -181,7 +218,8 @@ async fn refuse(state: &AppState, name: &str, view: Option<auth::View>) -> ApiRe
 /// Sign in: the Registry checks the password first, then this server's own accounts (staff who
 /// are not in the Registry). Then the account must be allowed the chosen view.
 #[utoipa::path(post, path = "/api/v1/auth/login", tag = "auth", request_body = LoginRequest,
-    responses((status = 200), (status = 401, description = "Wrong username or password"), (status = 403, description = "Account locked, or the view is not allowed")))]
+    responses((status = 200), (status = 401, description = "Wrong username or password"), (status = 403, description = "Account locked, or the view is not allowed"),
+        (status = 503, description = "The Registry could not check the password (down, restarting, or out of licence places)")))]
 pub async fn login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> ApiResult<Response> {
     if state.config.auth_mode != AuthMode::Local {
         return Err(AppError::Conflict("sign-in is not turned on on this server".into()));
@@ -198,7 +236,12 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<LoginRequest>)
     if locked {
         return Err(AppError::Forbidden(format!("Too many wrong passwords. Try again in {LOCK_MINUTES} minutes, or contact the ICT Unit.")));
     }
-    let groups = if name.is_empty() { None } else { registry_sign_in(&name, &req.password).await };
+    let check = if name.is_empty() { RegistryCheck::Refused } else { registry_sign_in(&name, &req.password).await };
+    let (groups, registry_down) = match check {
+        RegistryCheck::Accepted(g) => (Some(g), None),
+        RegistryCheck::Refused => (None, None),
+        RegistryCheck::Unavailable(why) => (None, Some(why)),
+    };
     let from_registry = groups.is_some();
     let extra = groups.as_deref().map(auth::registry_access).unwrap_or(auth::Access { admin: false, staff: false });
     let (sid, code) = if from_registry {
@@ -212,6 +255,13 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<LoginRequest>)
              WHERE p.is_user AND NOT p.is_locked AND lower(p.code) = $1")
             .bind(&short).fetch_optional(&state.pool).await?;
         let Some(r) = row else {
+            // Not a local account, and the Registry could not say: tell the truth, and do not
+            // count it towards the lockout (the password may well be right).
+            if let Some(why) = registry_down {
+                log(&state, "anonymous", "auth_login_registry_unavailable", &short, json!({ "reason": why })).await?;
+                return Err(AppError::ServiceUnavailable(format!(
+                    "Your password could not be checked: {why}. Try again in a minute; if it keeps happening, contact the ICT Unit.")));
+            }
             // The same work and the same answer as a wrong password: usernames cannot be probed.
             let _ = hash_blocking(req.password).await;
             return refuse(&state, &short, chosen).await;
@@ -387,5 +437,22 @@ mod tests {
             assert_eq!(p.len(), 12);
             assert_eq!(password_problem(&p, "ikem"), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod registry_check_tests {
+    use super::*;
+
+    #[test]
+    fn a_registry_that_cannot_answer_is_not_a_wrong_password() {
+        let refused = LrsError::Fault("AuthenticationService HTTP 500: Logon failure: unknown user name or bad password.".into());
+        assert!(registry_unavailable(&refused).is_none());
+        let full = LrsError::Fault("AuthenticationService HTTP 500: The number of authenticated users has exceeded the number of supported by license.".into());
+        assert!(registry_unavailable(&full).is_some_and(|w| w.contains("licence")));
+        let starting = LrsError::Fault("AuthenticationService HTTP 404: <html>Not Found</html>".into());
+        assert!(registry_unavailable(&starting).is_some_and(|w| w.contains("not ready")));
+        assert!(registry_unavailable(&LrsError::Http("timed out".into())).is_some_and(|w| w.contains("not answering")));
+        assert!(registry_unavailable(&LrsError::NoTicket).is_some());
     }
 }
