@@ -1,0 +1,102 @@
+# ArcSDE connections on PRODUCTIONMC (10.10.10.6)
+
+## The problem
+
+ArcSDE 10.2.1 (Windows service `sde`, `giomgr` on port 5151) starts one `gsrvr.exe` per open
+connection and allows **64** (`sde.SDE_server_config` `CONNECTIONS`). Aumentum's own service
+(`ILS MultiCadastre Server`, shown as *AUMENTUM CADASTRE Server*, `DocSvr.exe`) opens one for its
+web-service lookups and does not give it back. At 64, every UPIN lookup fails with
+"Object reference not set to an instance of an object" and the Cadastre Editor on .11 pauses commits.
+Seen 10 Nov, 18 Nov and 9 Dec 2026. On 10 Nov all 64 were user `SDE` from `PRODUCTIONMC` itself,
+application-server connections.
+
+The Registry on .5 calls the same web service to create jobs, so the leak is partly Aumentum's own
+and cannot be fixed inside it. The permanent fix is in three parts:
+
+1. **ArcSDE watchdog on .6** (section 2): every 10 minutes it frees only leaked connections, before
+   they reach 64. Editors' connections are never touched. This is the part that keeps it fixed.
+2. **The Cadastre Editor on .11 holds one Aumentum session** and no longer signs in for its health
+   check (`crates/cadastre-server/src/aumentum.rs`, `probe`), so it adds nothing to the leak.
+3. **TCP keepalive** (section 1), optional: the watchdog already frees connections whose program
+   died. Keepalive alone would not stop the leak, since Aumentum's service is alive.
+
+## 1. Turn on TCP keepalive (once)
+
+On 10 Nov `TCPKEEPALIVE` was `0` (off). Do this at a quiet time: step 4 restarts ArcSDE and
+drops every connection (editors save and close ArcMap first).
+
+1. Remote Desktop to 10.10.10.6 (`tools/aumentum-inventory/connect-production.sh`), open an
+   **administrator** command prompt.
+2. See the current value (prompts for the `sde` user's password):
+   ```
+   sdeconfig -o list -i sde -D sde -u sde | findstr /i "TCPKEEPALIVE CONNECTIONS"
+   ```
+   `sdeconfig` is in ArcSDE's `bin` folder (ArcGIS\ArcSDE\sqlexe\bin); `cd` there if it is not on PATH.
+3. Turn it on:
+   ```
+   sdeconfig -o alter -v TCPKEEPALIVE=1 -i sde -D sde -u sde
+   ```
+   If `sdeconfig` is not available, the same change in SSMS, connected to
+   `PRODUCTIONMC\PRODUCTIONMC` as an administrator:
+   ```sql
+   SELECT prop_name, num_prop_value, char_prop_value FROM sde.SDE_server_config WHERE prop_name = 'TCPKEEPALIVE';
+   UPDATE sde.SDE_server_config SET num_prop_value = 1 WHERE prop_name = 'TCPKEEPALIVE';
+   ```
+4. ArcSDE reads its settings when it starts, so restart it, then Aumentum:
+   ```
+   taskkill /f /im gsrvr.exe
+   sc stop sde
+   sc start sde
+   sc query sde
+   sc stop "ILS MultiCadastre Server"
+   sc start "ILS MultiCadastre Server"
+   sc query "ILS MultiCadastre Server"
+   ```
+   Repeat the `start` / `query` pair until each says `RUNNING`.
+5. Check: step 2 again shows `TCPKEEPALIVE  1`.
+6. Optional: Windows waits **2 hours** of silence before its first keepalive probe. To find dead
+   clients sooner, set it to 5 minutes (all programs on .6; needs a restart of .6):
+   ```
+   reg add HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters /v KeepAliveTime /t REG_DWORD /d 300000 /f
+   ```
+
+To undo: `sdeconfig -o alter -v TCPKEEPALIVE=0 ...` and restart as in step 4.
+
+## 2. ArcSDE watchdog (scheduled task, every 10 minutes)
+
+`tools/aumentum-inventory/arcsde-watchdog.ps1`, installed as the Windows scheduled task
+**ArcSDE watchdog** (every 10 minutes, as SYSTEM). Each run it finds the program at the other end
+of every `gsrvr.exe` connection and sorts it:
+
+| Owner | Meaning | What the watchdog does |
+|---|---|---|
+| `docsvr` | Aumentum's service (`ILS MultiCadastre Server`) | at 48 or more connections in total: kills these and restarts the service |
+| `dead` | no program at the other end any more | kills it once it is 30 min old |
+| anything else (`ArcMap`, `remote 10.10.10.x`, ArcGIS Server) | in use | **never touched** |
+
+If it cannot see any owner at all, it kills nothing, unless the total reaches 60 (every lookup
+is about to fail): then the full reset (all `gsrvr.exe`, service restart).
+
+Log: one line per run (`gsrvr 23 (docsvr 19, ArcMap 3, dead 1)`), plus every action, in
+`C:\Scripts\logs\arcsde-watchdog-YYYYMMDD.log`, kept 90 days.
+
+### Install (once)
+
+Inside a Remote Desktop session on .6, administrator prompt, **while someone has ArcMap open**:
+```
+\\tsclient\inventory\install-arcsde-watchdog.cmd
+```
+It copies the script to `C:\Scripts`, does a dry run listing every connection and its owner, and
+waits. Check that the ArcMap user's connections show as `ArcMap` (or their PC's address), not
+`dead` or `docsvr`, then press a key to install. If they show wrongly, close the window and send
+the list: the owner detection needs adjusting before it may kill anything.
+
+Check: `schtasks /query /tn "ArcSDE watchdog" /v /fo list`. Remove:
+`schtasks /delete /tn "ArcSDE watchdog" /f`. Settings (`-Threshold 48`, `-LastResort 60`,
+`-DeadMinutes 30`) are parameters of the script.
+
+Notes:
+- A restart of `ILS MultiCadastre Server` is a few seconds without Aumentum lookups; the
+  Cadastre Editor on .11 signs in afresh by itself.
+- Tested on 9 Dec 2026 against simulated connection lists only (PowerShell 7 in Docker); the
+  install dry run is its first look at the real machine.

@@ -201,15 +201,17 @@ async fn recheck(upin: String) {
     }
 }
 
-/// Sign in and out only. The probe used to look up a UPIN too, but Aumentum opens an ArcSDE
-/// connection for every lookup session and does not give it back: a probe a minute filled
-/// ArcSDE's 64 connections in under two hours ("Maximum number of connections to instance
-/// exceeded", 2026-11-10), after which every lookup failed. Sign-in does not touch ArcSDE. A
-/// lookup Aumentum signs in for and then fails is still reported, from the last real lookup,
-/// and asked once more (`recheck`) so the warning clears soon after Aumentum is fixed.
+/// Checks the shared session only: signs in when there is none yet, and otherwise asks nothing of
+/// Aumentum. The probe used to look up a UPIN, and later to sign in and out every ten minutes,
+/// but Aumentum opens an ArcSDE connection for its sessions and does not give it back: a probe a
+/// minute filled ArcSDE's 64 connections in under two hours (2026-11-10), and ArcSDE filled again
+/// on 2026-12-09 with the probe signing in. Reusing the one session adds no session at all. A
+/// lookup that fails is still reported, from the last real lookup, and asked once more
+/// (`recheck`) so the warning clears soon after Aumentum is fixed.
 async fn probe() -> Result<(), Failure> {
-    let Some(check) = UpinCheck::sign_in().await? else { return Ok(()) };
-    check.sign_out().await;
+    if UpinCheck::shared().await?.is_none() {
+        return Ok(());
+    }
     // In the background: a slow lookup must not turn this answer into a timeout. A success drops
     // the cached warning (`note_lookup`), so the editor's next poll finds Aumentum back.
     if let Some(upin) = recheck_due() {
@@ -221,7 +223,8 @@ async fn probe() -> Result<(), Failure> {
     }
 }
 
-/// Whether Aumentum answers, from a check at most ten minutes old (two while it fails).
+/// Whether Aumentum answers, from a check at most ten minutes old (two while it fails). Network
+/// trouble with a session already held shows at the next real lookup (commit or watch), not here.
 pub async fn health() -> Health {
     let server = std::env::var("CADASTRE_AUMENTUM_JOBSERVICE_URL").ok().and_then(|u| host_of(u.trim()));
     let outbound_addr = std::env::var("CADASTRE_OUTBOUND_ADDR").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -351,10 +354,6 @@ impl UpinCheck {
     /// Done with the check. The shared session stays signed in for the next one (see `UpinCheck`).
     pub async fn close(self) {}
 
-    /// Sign out (the health probe's own session, which never looks anything up).
-    async fn sign_out(self) {
-        let _ = http(&self.url, "POST", &[("Content-Type", "text/xml; charset=utf-8".into()), ("SOAPAction", format!("\"{NS}LogOut\"")), ("Cookie", self.cookie.clone())], &envelope("LogOut", "")).await;
-    }
 }
 
 #[cfg(test)]
