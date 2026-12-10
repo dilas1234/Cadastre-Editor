@@ -239,7 +239,7 @@ pub(crate) async fn resolve_actor(state: &AppState, user: &AuthUser) -> ApiResul
     Ok(Actor { sid, sids, admin: user.has_role("admin") || aumentum_admin, label: login })
 }
 
-async fn task_permitted(conn: &mut sqlx::PgConnection, task_id: i32) -> ApiResult<Vec<i32>> {
+pub(crate) async fn task_permitted(conn: &mut sqlx::PgConnection, task_id: i32) -> ApiResult<Vec<i32>> {
     Ok(sqlx::query_scalar("SELECT sid FROM cadastre.wf_task_permission WHERE task_id = $1")
         .bind(task_id)
         .fetch_all(conn)
@@ -432,7 +432,7 @@ pub async fn list_jobs(State(state): State<AppState>, Query(q): Query<WfJobQuery
     Ok(Json(WfJobListDto { total, jobs }))
 }
 
-async fn load_detail(state: &AppState, id: i32) -> ApiResult<WfJobDetailDto> {
+pub(crate) async fn load_detail(state: &AppState, id: i32) -> ApiResult<WfJobDetailDto> {
     let row = sqlx::query(&format!("{JOB_SELECT} WHERE j.id = $1"))
         .bind(id)
         .fetch_optional(&state.pool)
@@ -503,7 +503,7 @@ async fn plot_tools(pool: &sqlx::PgPool, current: &[WfStepDto], next: &[i32]) ->
     Ok((None, vec![]))
 }
 
-async fn graph(pool: &sqlx::PgPool, job_type_id: i32) -> ApiResult<(Vec<Edge>, Option<i32>)> {
+pub(crate) async fn graph(pool: &sqlx::PgPool, job_type_id: i32) -> ApiResult<(Vec<Edge>, Option<i32>)> {
     let edges = sqlx::query_as::<_, (i32, Option<i32>)>("SELECT task_id, next_task_id FROM cadastre.wf_task_flow WHERE job_type_id = $1")
         .bind(job_type_id)
         .fetch_all(pool)
@@ -710,6 +710,7 @@ pub async fn advance(State(state): State<AppState>, user: AuthUser, Path(id): Pa
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            crate::routes::sendback::completed(&mut tx, id, &actor.label).await?;
             json!({ "from_task": current, "completed": true, "comment": req.comment })
         }
         Advance::To(next) => {
@@ -731,6 +732,7 @@ pub async fn advance(State(state): State<AppState>, user: AuthUser, Path(id): Pa
                 .execute(&mut *tx)
                 .await?;
             notify_assignment(&mut tx, id, next, assignee).await?;
+            crate::routes::sendback::arrived(&mut tx, id, next, &actor.label).await?;
             json!({ "from_task": current, "to_task": next, "assigned_sid": assignee, "comment": req.comment })
         }
     };
@@ -801,9 +803,14 @@ pub async fn hold(State(state): State<AppState>, user: AuthUser, Path(id): Path<
             return Err(AppError::Forbidden(format!("{} may not act on this task", actor.label)));
         }
     }
-    sqlx::query("UPDATE cadastre.wf_job_instance SET status = $2, updated = now()::timestamp WHERE id = $1")
+    // Resuming a job a send-back escalated: it returns to the status it had (a completed job
+    // stays completed) and the send-back count starts again.
+    let back: i16 = if req.hold { 8 } else {
+        crate::routes::sendback::resumed(&mut tx, id, &actor.label, req.comment.as_deref()).await?.unwrap_or(2)
+    };
+    sqlx::query("UPDATE cadastre.wf_job_instance SET status = $2, ended = CASE WHEN $2 = 3 THEN COALESCE(ended, now()::timestamp) ELSE ended END, updated = now()::timestamp WHERE id = $1")
         .bind(id)
-        .bind(if req.hold { 8i16 } else { 2i16 })
+        .bind(back)
         .execute(&mut *tx)
         .await?;
     audit::append(&mut tx, &actor.label, if req.hold { "wf_hold" } else { "wf_resume" }, "wf_job_instance", Some(&id.to_string()), json!({ "comment": req.comment })).await?;
@@ -1377,7 +1384,7 @@ async fn complete_after_commit(
             for next in path {
                 close_open_task(&mut *tx, id, current, None).await?;
                 let assignee = default_assignee(&mut *tx, next).await?;
-                open_next_task(&mut *tx, id, job_type_id, next, assignee).await?;
+                open_next_task(&mut *tx, id, job_type_id, next, assignee, actor).await?;
                 audit::append(&mut *tx, actor, "wf_advance", "wf_job_instance", Some(&id.to_string()), json!({ "from_task": current, "to_task": next, "fast_track": true })).await?;
                 passed.push(next);
                 current = next;
@@ -1391,6 +1398,7 @@ async fn complete_after_commit(
             .execute(&mut *tx)
             .await?;
         audit::append(&mut *tx, actor, "wf_complete", "wf_job_instance", Some(&id.to_string()), json!({ "from_task": current, "fast_track": true })).await?;
+        crate::routes::sendback::completed(&mut *tx, id, actor).await?;
         return Ok((true, passed));
     }
     Ok((false, passed))
@@ -1423,12 +1431,13 @@ async fn close_open_task(conn: &mut sqlx::PgConnection, id: i32, task: i32, comm
 }
 
 /// Move the job onto `next`, opening a task instance for it and assigning its default principal.
-async fn open_next_task(conn: &mut sqlx::PgConnection, id: i32, job_type_id: i32, next: i32, assignee: Option<i32>) -> ApiResult<()> {
+async fn open_next_task(conn: &mut sqlx::PgConnection, id: i32, job_type_id: i32, next: i32, assignee: Option<i32>, actor: &str) -> ApiResult<()> {
     sqlx::query("UPDATE cadastre.wf_job_instance SET current_task_id = $2, assigned_sid = $3, status = 2, updated = now()::timestamp WHERE id = $1")
         .bind(id).bind(next).bind(assignee).execute(&mut *conn).await?;
     sqlx::query("INSERT INTO cadastre.wf_task_instance (job_instance_id, job_type_id, task_id, sid, assigned) VALUES ($1, $2, $3, $4, now()::timestamp)")
         .bind(id).bind(job_type_id).bind(next).bind(assignee).execute(&mut *conn).await?;
-    notify_assignment(conn, id, next, assignee).await?;
+    notify_assignment(&mut *conn, id, next, assignee).await?;
+    crate::routes::sendback::arrived(conn, id, next, actor).await?;
     Ok(())
 }
 
@@ -1491,7 +1500,7 @@ pub async fn finish(State(state): State<AppState>, user: AuthUser, Path(id): Pat
             }
             close_open_task(&mut tx, id, current, req.comment.as_deref()).await?;
             let assignee = default_assignee(&mut tx, next).await?;
-            open_next_task(&mut tx, id, job_type_id, next, assignee).await?;
+            open_next_task(&mut tx, id, job_type_id, next, assignee, &actor.label).await?;
             audit::append(&mut tx, &actor.label, "wf_advance", "wf_job_instance", Some(&id.to_string()), json!({ "from_task": current, "to_task": next, "fast_track": true })).await?;
             passed.push(next);
             current = next;

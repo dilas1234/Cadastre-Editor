@@ -139,6 +139,74 @@ pub fn effective_sids(user_sid: i32, membership: &[(i32, i32)]) -> Vec<i32> {
     }
 }
 
+/// The third send-back of a job to the same task for the same reason goes to a supervisor (the job
+/// is put on hold) instead of going back again.
+pub const SEND_BACK_LIMIT: usize = 3;
+
+/// Where a job on `current` may be sent back to: the tasks it has been through (`history`, oldest
+/// first) and the job type's extra routes from `current` (`routes`), except `current` itself, its
+/// next tasks (those are a normal Advance, e.g. Review → Plot rework), and tasks from which the
+/// workflow cannot come back to `current` (the job must return to the sender). Oldest first, once
+/// each.
+pub fn return_targets(edges: &[Edge], history: &[i32], routes: &[i32], current: i32) -> Vec<i32> {
+    let next = next_tasks(edges, current);
+    let mut out: Vec<i32> = Vec::new();
+    for &t in history.iter().chain(routes) {
+        if t == current || next.contains(&t) || out.contains(&t) {
+            continue;
+        }
+        if path_to(edges, t, current).is_some() {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Why a send-back was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReturnError {
+    /// The job cannot be sent back anywhere from here.
+    NoTargets,
+    /// The requested task is not one of the targets.
+    NotATarget { requested: i32, allowed: Vec<i32> },
+    /// No task was given and the reason names none: one of these must be chosen.
+    ChooseTarget { allowed: Vec<i32> },
+}
+
+/// Resolve a send-back's destination: the requested task (must be a target); else the reason's
+/// default (`default`, the job's first task of the reason's unit, if it is a target); else the only
+/// target.
+pub fn resolve_return(targets: &[i32], requested: Option<i32>, default: Option<i32>) -> Result<i32, ReturnError> {
+    if targets.is_empty() {
+        return Err(ReturnError::NoTargets);
+    }
+    match requested {
+        Some(t) if targets.contains(&t) => Ok(t),
+        Some(t) => Err(ReturnError::NotATarget { requested: t, allowed: targets.to_vec() }),
+        None => match default.filter(|d| targets.contains(d)) {
+            Some(d) => Ok(d),
+            None if targets.len() == 1 => Ok(targets[0]),
+            None => Err(ReturnError::ChooseTarget { allowed: targets.to_vec() }),
+        },
+    }
+}
+
+/// Whether this send-back (after `earlier` ones of the same job, to the same task, for the same
+/// reason, since a supervisor last resumed it) is escalated instead of sent.
+pub fn escalates(earlier: usize) -> bool {
+    earlier + 1 >= SEND_BACK_LIMIT
+}
+
+/// The send-back reason a failed system check suggests (the dialog pre-selects it).
+pub fn reason_for_check(check: &str) -> Option<&'static str> {
+    match check {
+        "title" => Some("registry_link"),
+        "drop_point" => Some("duplicate_parcel"),
+        "fabric_overlap" | "aumentum" | "near_miss" | "near_corners" => Some("shape_wrong"),
+        _ => None,
+    }
+}
+
 /// Parse Aumentum's `Step.commands` text (`<command>X</command>...`) into the ordered tool list.
 pub fn parse_commands(xml: &str) -> Vec<String> {
     xml.split("<command>")
@@ -161,6 +229,40 @@ mod tests {
             .into_iter()
             .map(|(t, n)| Edge { task_id: t, next_task_id: Some(n) })
             .collect()
+    }
+
+    #[test]
+    fn send_back_goes_to_earlier_tasks_that_lead_back_to_the_sender() {
+        let g = deed_plan_v2();
+        // WF-16571's history: Search, Plot, Review, Commit, then the plan (12).
+        let history = [10, 13, 14, 9, 12];
+        assert_eq!(return_targets(&g, &history, &[], 12), vec![10, 13, 14, 9]);
+        // From Review, Plot is a next task (rework): that is an Advance, not a send-back.
+        assert_eq!(return_targets(&g, &[10, 13, 14], &[], 14), vec![10]);
+        // A task that cannot lead back to the sender is no target (12 is the end).
+        assert_eq!(return_targets(&g, &[10, 12], &[], 13), vec![10]);
+        // A configured route adds a task the job never passed.
+        assert_eq!(return_targets(&g, &[10, 12], &[13], 12), vec![10, 13]);
+        assert_eq!(return_targets(&g, &[12], &[], 12), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn send_back_target_is_the_request_then_the_reasons_unit_then_the_only_one() {
+        assert_eq!(resolve_return(&[10, 13], Some(13), Some(10)), Ok(13));
+        assert_eq!(resolve_return(&[10, 13], Some(14), None), Err(ReturnError::NotATarget { requested: 14, allowed: vec![10, 13] }));
+        assert_eq!(resolve_return(&[10, 13], None, Some(13)), Ok(13));
+        assert_eq!(resolve_return(&[10, 13], None, Some(99)), Err(ReturnError::ChooseTarget { allowed: vec![10, 13] }));
+        assert_eq!(resolve_return(&[13], None, None), Ok(13));
+        assert_eq!(resolve_return(&[], Some(13), None), Err(ReturnError::NoTargets));
+    }
+
+    #[test]
+    fn the_third_send_back_for_the_same_reason_escalates() {
+        assert!(!escalates(0));
+        assert!(!escalates(1));
+        assert!(escalates(2));
+        assert_eq!(reason_for_check("title"), Some("registry_link"));
+        assert_eq!(reason_for_check("transaction"), None);
     }
 
     #[test]
