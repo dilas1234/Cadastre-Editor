@@ -17,7 +17,7 @@ setting() {
   local f v
   for f in "$envf" "$here/.env"; do
     [ -r "$f" ] || continue
-    v=$({ grep -E "^$1=" "$f" || true; } | head -1 | cut -d= -f2- | sed -e "s/^[\"']//" -e "s/[\"']$//")
+    v=$({ grep -E "^$1=" "$f" || true; } | head -1 | cut -d= -f2- | sed -e 's/[[:space:]]*$//' -e "s/^[\"']//" -e "s/[\"']$//")
     [ -n "$v" ] && { echo "$v"; return; }
   done
 }
