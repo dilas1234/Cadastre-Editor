@@ -15,7 +15,7 @@
     2. Firewall rule "PLAGIS SQL Server 1433": inbound TCP 1433 from -RemoteIp, ALL profiles, so SQL
        stays reachable even when step 1 cannot fix the profile. Created if missing; recreated if it
        is disabled or differs.
-    3. SQL Server service(s) (MSSQLSERVER / MSSQL$*): start mode Automatic, and started if stopped.
+    3. SQL Server service(s) (MSSQLSERVER / MSSQL$*, not Windows' internal ##WID): start mode Automatic, and started if stopped.
     4. Port 1433 listening: logs a warning if not.
   Log: C:\Scripts\logs\sql-access-YYYYMMDD.log (kept 90 days). -DryRun: check and log, change nothing.
 #>
@@ -66,7 +66,8 @@ if ($ok) {
 }
 
 # --- 3. SQL Server service(s) ------------------------------------------------------------------
-$sql = @(Get-WmiObject Win32_Service | Where-Object { $_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*' })
+# Skips Windows' own internal instances (MSSQL$MICROSOFT##WID etc.): Manual and started on demand by design.
+$sql = @(Get-WmiObject Win32_Service | Where-Object { ($_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*') -and $_.Name -notlike '*##*' })
 if ($sql.Count -eq 0) { Log "WARNING: no SQL Server service (MSSQLSERVER / MSSQL`$*) found" }
 foreach ($s in $sql) {
   Log ("service {0}: {1}, start mode {2}" -f $s.Name, $s.State, $s.StartMode)
