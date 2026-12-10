@@ -53,8 +53,9 @@ pub async fn overlap_min_width(conn: &mut sqlx::PgConnection) -> ApiResult<f64> 
 /// `width` (a SQL expression, in metres). Shrinking the overlap by half the width on every side
 /// leaves nothing of a strip thinner than that.
 pub fn counts_sql(a: &str, b: &str, width: &str) -> String {
-    format!("(ST_Area(ST_Intersection({a}, {b})) > {MIN_OVERLAP_M2} \
-             AND NOT ST_IsEmpty(ST_Buffer(ST_CollectionExtract(ST_Intersection({a}, {b}), 3), -({width}) / 2.0)))")
+    // Through cadastre.valid_geom: an invalid stored shape is repaired for the test, not fatal.
+    format!("(ST_Area(ST_Intersection(cadastre.valid_geom({a}), cadastre.valid_geom({b}))) > {MIN_OVERLAP_M2} \
+             AND NOT ST_IsEmpty(ST_Buffer(ST_CollectionExtract(ST_Intersection(cadastre.valid_geom({a}), cadastre.valid_geom({b})), 3), -({width}) / 2.0)))")
 }
 /// Gaps narrower than this (m) to a committed neighbour are reported as near misses.
 const NEAR_MISS_M: f64 = 0.10;
@@ -345,14 +346,39 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
     let g = "ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($1), 32632))";
     let mut items = Vec::new();
 
+    // 0. The shape itself. The overlap tests below repair it (ST_MakeValid), so a boundary that
+    //    crosses itself would pass them and be committed as it is: PL000000024077 (PL67808) and
+    //    PL000000024175 (PL67700), committed 12-13 Nov 2026, later broke every check near them.
+    let crossings: Vec<(Option<String>, String, f64, f64)> = if vertices.len() >= 3 {
+        sqlx::query_as("SELECT NULL::text, d.reason, ST_X(d.location), ST_Y(d.location) \
+                        FROM ST_IsValidDetail(ST_SetSRID(ST_GeomFromGeoJSON($1), 32632)) d WHERE NOT d.valid AND d.location IS NOT NULL")
+            .bind(&shape).fetch_all(&mut *conn).await?
+    } else if let Some(j) = cadastre_job {
+        sqlx::query_as("SELECT p.parcel_number, d.reason, ST_X(d.location), ST_Y(d.location) \
+                        FROM cadastre.parcel p, ST_IsValidDetail(p.geom) d \
+                        WHERE p.job_id = $1 AND p.status = 'draft' AND ($2::uuid IS NULL OR p.id <> $2) AND NOT d.valid AND d.location IS NOT NULL")
+            .bind(j).bind(editing_id).fetch_all(&mut *conn).await?
+    } else {
+        Vec::new()
+    };
+    if !crossings.is_empty() {
+        let d = crossings.iter().map(|(u, why, e, n)| {
+            let what = if why.contains("Self-intersection") { "the boundary crosses itself" } else { why.as_str() };
+            format!("{}{what} near E {e:.3}, N {n:.3}", u.as_ref().map(|u| format!("{u}: ")).unwrap_or_default())
+        }).collect::<Vec<_>>().join("; ");
+        items.push(item("shape", "Shape", "fail",
+            format!("{d}. A corner is out of order or typed twice: fix the corner list (Edit Sketch Properties) and check again."),
+            crossings.iter().filter_map(|c| c.0.clone()).collect()));
+    }
+
     let width = overlap_min_width(&mut conn).await?;
     let mut slivers: Vec<(String, f64)> = Vec::new();
 
     // 1. Overlap with parcels committed here.
     let rows: Vec<(String, f64, bool)> = sqlx::query_as(&format!(
-        "SELECT p.parcel_number, ST_Area(ST_Intersection(p.geom, {g})) AS a, {} AS counts FROM cadastre.parcel p \
+        "SELECT p.parcel_number, ST_Area(ST_Intersection(cadastre.valid_geom(p.geom), {g})) AS a, {} AS counts FROM cadastre.parcel p \
          WHERE p.status = 'posted' AND p.geom && {g} AND NOT (p.parcel_number = ANY($2)) \
-           AND ST_Area(ST_Intersection(p.geom, {g})) > $3 ORDER BY a DESC LIMIT 50", counts_sql("p.geom", g, "$4")))
+           AND ST_Area(ST_Intersection(cadastre.valid_geom(p.geom), {g})) > $3 ORDER BY a DESC LIMIT 50", counts_sql("p.geom", g, "$4")))
         .bind(&shape).bind(&mutated).bind(MIN_OVERLAP_M2).bind(width).fetch_all(&mut *conn).await?;
     let ours: Vec<(String, f64)> = rows.iter().filter(|r| r.2).map(|r| (r.0.clone(), r.1)).collect();
     slivers.extend(rows.iter().filter(|r| !r.2).map(|r| (r.0.clone(), r.1)));
@@ -402,7 +428,7 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
                         if class == AumentumHit::Own { continue; }
                         let upin = p.upin;
                         let r = sqlx::query(&format!(
-                            "SELECT ST_Area(ST_Intersection(o, {g})) AS a, ST_Contains(o, ST_SetSRID(ST_MakePoint($3, $4), 32632)) AS at_point, {} AS counts \
+                            "SELECT ST_Area(ST_Intersection(cadastre.valid_geom(o), {g})) AS a, ST_Contains(o, ST_SetSRID(ST_MakePoint($3, $4), 32632)) AS at_point, {} AS counts \
                              FROM (SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($2), 32632)) AS o) s", counts_sql("o", g, "$5")))
                             .bind(&shape).bind(&p.geometry).bind(pe).bind(pn).bind(width).fetch_one(&mut *conn).await;
                         let Ok(r) = r else { continue };

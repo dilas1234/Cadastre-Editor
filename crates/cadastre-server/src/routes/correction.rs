@@ -165,7 +165,7 @@ pub async fn why_not_current(pool: &sqlx::PgPool, upin: &str) -> ApiResult<Optio
                 EXISTS (SELECT 1 FROM cadastre.registry_property r WHERE r.upin = a.upin) AS registry, \
                 (a.upin <> $2 AND EXISTS (SELECT 1 FROM cadastre.parcel p JOIN cadastre.parcel q ON q.parcel_number = $2 AND q.status = 'posted' AND q.geom && p.geom \
                    WHERE p.parcel_number = a.upin AND p.status = 'posted' \
-                     AND ST_Area(ST_Intersection(p.geom, q.geom)) > 0.5 * least(ST_Area(p.geom), ST_Area(q.geom)))) AS same_land \
+                     AND ST_Area(ST_Intersection(cadastre.valid_geom(p.geom), cadastre.valid_geom(q.geom))) > 0.5 * least(ST_Area(p.geom), ST_Area(q.geom)))) AS same_land \
          FROM cadastre.parcel_attribute a WHERE upper(replace(a.property_number, ' ', '')) = $1 AND a.upin IS NOT NULL \
          GROUP BY a.upin ORDER BY max(a.creation_date) DESC NULLS LAST, a.upin DESC")
         .bind(&file).bind(upin).fetch_all(pool).await?;
@@ -218,7 +218,7 @@ pub async fn pull_back_retires<'e, E: sqlx::PgExecutor<'e>>(ex: E, upin: &str) -
          SELECT DISTINCT q.parcel_number FROM me, cadastre.parcel q \
          JOIN cadastre.parcel_attribute a ON a.upin = q.parcel_number AND upper(replace(a.property_number, ' ', '')) IN (SELECT file FROM f) \
          WHERE q.status = 'posted' AND q.parcel_number <> $1 AND q.geom && me.geom \
-           AND ST_Area(ST_Intersection(q.geom, me.geom)) >= $2 * greatest(ST_Area(q.geom), ST_Area(me.geom)) \
+           AND ST_Area(ST_Intersection(cadastre.valid_geom(q.geom), cadastre.valid_geom(me.geom))) >= $2 * greatest(ST_Area(q.geom), ST_Area(me.geom)) \
            AND NOT EXISTS (SELECT 1 FROM cadastre.registry_property r WHERE r.upin = q.parcel_number) \
            AND NOT EXISTS (SELECT 1 FROM cadastre.parcel_lineage l WHERE l.upin = q.parcel_number OR l.parent_upin = q.parcel_number) \
          ORDER BY 1")

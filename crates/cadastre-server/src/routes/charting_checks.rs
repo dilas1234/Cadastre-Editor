@@ -196,7 +196,7 @@ pub async fn run(pool: &sqlx::PgPool, upins: &[String], file_no: Option<&str>) -
     let me = "(SELECT ST_Union(geom) FROM cadastre.parcel WHERE status = 'posted' AND parcel_number = ANY($1))";
     let rows = sqlx::query(&format!(
         "WITH me AS (SELECT {me} AS g) \
-         SELECT p.parcel_number, p.status, ST_Area(ST_Intersection(p.geom, me.g)) AS a, {} AS counts, \
+         SELECT p.parcel_number, p.status, ST_Area(ST_Intersection(cadastre.valid_geom(p.geom), cadastre.valid_geom(me.g))) AS a, {} AS counts, \
                 COALESCE(NULLIF(btrim(r.refnum), ''), r.su_id, CASE WHEN at.linkage_status = 1 THEN COALESCE(NULLIF(btrim(at.property_number), ''), at.lrs_id) END) AS title, \
                 at.property_number AS file_no \
          FROM cadastre.parcel p CROSS JOIN me \
@@ -204,7 +204,7 @@ pub async fn run(pool: &sqlx::PgPool, upins: &[String], file_no: Option<&str>) -
          LEFT JOIN LATERAL (SELECT y.refnum, y.su_id FROM cadastre.registry_property y WHERE p.status = 'posted' AND y.upin = p.parcel_number LIMIT 1) r ON true \
          WHERE p.geom && me.g AND p.status IN ('posted', 'archived', 'historic') AND p.parcel_number IS NOT NULL AND NOT (p.parcel_number = ANY($1)) \
            AND NOT EXISTS (SELECT 1 FROM cadastre.parcel_lineage l WHERE (l.upin = ANY($1)) AND (l.parent_id = p.id OR l.parent_upin = p.parcel_number)) \
-           AND ST_Area(ST_Intersection(p.geom, me.g)) > $3 \
+           AND ST_Area(ST_Intersection(cadastre.valid_geom(p.geom), cadastre.valid_geom(me.g))) > $3 \
          ORDER BY (p.status = 'posted') DESC, a DESC LIMIT 50", counts_sql("p.geom", "me.g", "$2")))
         .bind(upins).bind(width).bind(MIN_OVERLAP_M2).fetch_all(&mut *conn).await?;
     let mut touches: Vec<Touch> = Vec::new();

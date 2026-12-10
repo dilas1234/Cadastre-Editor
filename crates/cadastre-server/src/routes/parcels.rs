@@ -674,8 +674,8 @@ pub async fn sketch_overlaps(State(state): State<AppState>, Json(req): Json<Sket
     let rows = sqlx::query(&format!(
         "WITH s AS (SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($1), 32632)) AS g), \
               pt AS (SELECT ST_PointOnSurface(g) AS p FROM s) \
-         SELECT p.parcel_number, ST_Area(ST_Intersection(p.geom, s.g)) AS a, {} AS counts, \
-                ST_AsGeoJSON(ST_Transform(ST_Intersection(p.geom, s.g), 4326), 7)::json AS geom, \
+         SELECT p.parcel_number, ST_Area(ST_Intersection(cadastre.valid_geom(p.geom), cadastre.valid_geom(s.g))) AS a, {} AS counts, \
+                ST_AsGeoJSON(ST_Transform(ST_Intersection(cadastre.valid_geom(p.geom), cadastre.valid_geom(s.g)), 4326), 7)::json AS geom, \
                 ST_Contains(p.geom, (SELECT p FROM pt)) AS at_point, \
                 COALESCE(r.su_id, x.lrs_id) AS su_id, COALESCE(r.refnum, x.property_number) AS refnum, \
                 (r.su_id IS NOT NULL OR x.lrs_id IS NOT NULL) AS titled \
