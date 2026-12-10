@@ -283,7 +283,7 @@ pub async fn adjoining(State(state): State<AppState>, user: AuthUser, Json(req):
     for (upin, source, other) in found {
         let o = "ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($2), 32632))";
         let row = sqlx::query(&format!(
-            "SELECT ST_Distance(o, g) AS d, ST_Area(ST_Intersection(o, g)) AS a, {} AS counts FROM (SELECT {o} AS o, {g} AS g) s", precheck::counts_sql("o", "g", "$3")))
+            "SELECT ST_Distance(o, g) AS d, ST_Area(ST_Intersection(cadastre.valid_geom(o), cadastre.valid_geom(g))) AS a, {} AS counts FROM (SELECT {o} AS o, {g} AS g) s", precheck::counts_sql("o", "g", "$3")))
             .bind(&shape).bind(&other).bind(width).fetch_one(&mut *conn).await;
         let Ok(row) = row else {
             warnings.push(format!("The shape of {} could not be read.", if upin.is_empty() { "an Aumentum parcel without UPIN" } else { &upin }));
