@@ -27,6 +27,7 @@ pub mod registry;
 #[cfg(feature = "registry-admin")]
 pub mod regadmin;
 pub mod reports;
+pub mod sendback;
 pub mod sessions;
 pub mod survey;
 pub mod survey_tools;
@@ -84,6 +85,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/wf/jobs/{id}/advance", post(wf::advance))
         .route("/api/v1/wf/jobs/{id}/assign", post(wf::assign))
         .route("/api/v1/wf/jobs/{id}/hold", post(wf::hold))
+        .route("/api/v1/wf/jobs/{id}/return-targets", get(sendback::return_targets))
+        .route("/api/v1/wf/jobs/{id}/send-back", post(sendback::send_back))
+        .route("/api/v1/wf/returns", get(sendback::list))
+        .route("/api/v1/wf/returns/{rid}/withdraw", post(sendback::withdraw))
         .route("/api/v1/wf/jobs/{id}/editing", get(wf::get_editing).post(wf::start_editing))
         .route("/api/v1/wf/jobs/{id}/editing/corners", get(wfbeacons::corners))
         .route("/api/v1/wf/jobs/{id}/precheck", post(precheck::precheck))
