@@ -22,7 +22,7 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 url=""
 for envf in /etc/cadastre/cadastre-server.env "$here/.env"; do
   [ -r "$envf" ] || continue
-  url=$({ grep -E '^CADASTRE_DATABASE_URL=' "$envf" || true; } | head -1 | cut -d= -f2- | sed -e "s/^[\"']//" -e "s/[\"']$//")
+  url=$({ grep -E '^CADASTRE_DATABASE_URL=' "$envf" || true; } | head -1 | cut -d= -f2- | sed -e 's/[[:space:]]*$//' -e "s/^[\"']//" -e "s/[\"']$//")
   [ -n "$url" ] && break
 done
 if [ -z "$url" ] && [ -e /etc/cadastre/cadastre-server.env ]; then

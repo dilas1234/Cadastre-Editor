@@ -69,7 +69,7 @@ setting() {
   local envf v
   for envf in /etc/cadastre/cadastre-server.env "$here/.env"; do
     [ -r "$envf" ] || continue
-    v=$({ grep -E "^$1=" "$envf" || true; } | head -1 | cut -d= -f2- | sed -e "s/^[\"']//" -e "s/[\"']$//")
+    v=$({ grep -E "^$1=" "$envf" || true; } | head -1 | cut -d= -f2- | sed -e 's/[[:space:]]*$//' -e "s/^[\"']//" -e "s/[\"']$//")
     [ -n "$v" ] && { echo "$v"; return; }
   done
 }

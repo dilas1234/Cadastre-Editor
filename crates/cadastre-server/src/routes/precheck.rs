@@ -121,6 +121,12 @@ fn item(check: &str, label: &str, result: &str, detail: impl Into<String>, upins
     PrecheckItem { check: check.into(), label: label.into(), result: result.into(), detail: detail.into(), upins, fixes: Vec::new() }
 }
 
+/// The pull-back notice: the live duplicates this commit archives.
+fn item_pull_back(items: &mut Vec<PrecheckItem>, detail: String, upins: Vec<String>) {
+    items.push(item("pull_back", "Duplicate retired", "warn",
+        format!("Committing archives {detail}. The file keeps the Registry's UPIN; nothing is written to the Registry."), upins));
+}
+
 /// For a passing overlap check: the shared-boundary differences it let through, if any.
 fn sliver_note(slivers: &[(String, f64)], width: f64) -> String {
     if slivers.is_empty() {
@@ -310,6 +316,13 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
         None => Vec::new(),
     };
     own_posted.extend(corrected.iter().cloned());
+    // A pull-back (an archived UPIN the Registry holds, brought back over its live duplicate):
+    // the duplicate is retired at the commit, so it is not an overlap, a taken plot or a title.
+    let pulled_back = crate::routes::correction::pulled_back_duplicates(&mut conn, &corrected).await?;
+    for (dup, _) in &pulled_back {
+        if !mutated.contains(dup) { mutated.push(dup.clone()); }
+        if !own_posted.contains(dup) { own_posted.push(dup.clone()); }
+    }
 
     // The shape to check, as GeoJSON in EPSG:32632.
     let shape: Option<String> = if vertices.len() >= 3 {
@@ -518,6 +531,10 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
     } else {
         item("title", "Title on the land", "pass", "No title exists on this land, and the Registry property holds no UPIN.", vec![])
     });
+    if !pulled_back.is_empty() {
+        let d = pulled_back.iter().map(|(dup, kept)| format!("{dup} (live, the same plot as {kept}, which the Registry holds)")).collect::<Vec<_>>().join("; ");
+        item_pull_back(&mut items, d, pulled_back.iter().map(|p| p.0.clone()).collect());
+    }
     if id.is_some() {
         items.push(txn_item);
     }

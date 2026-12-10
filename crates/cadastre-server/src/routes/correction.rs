@@ -12,8 +12,14 @@
 //! archive a wrong parcel and digitise it again under a new UPIN, so a file can carry old UPINs;
 //! those are never brought back while the file has a current one.
 //!
+//! **Pull back.** One exception: when the Registry holds the archived UPIN and the file's live
+//! UPIN is the same plot drawn again (PL36233, 10 Dec 2026: the Registry held the archived
+//! PL000000021686, the live PL000000005846 was the same land), Correct brings the archived UPIN
+//! back and the commit retires the live duplicate ([`pull_back_retires`]). The Cadastre then
+//! matches the Registry and nothing is written to the Registry.
+//!
 //! Still refused: a parcel with split / merge lineage (its UPIN gave way to its children; that is
-//! a mutation job), and one archived with a reason (retired on purpose).
+//! a mutation job), and one archived with a reason (retired on purpose) unless it is pulled back.
 
 use axum::{extract::State, Json};
 use serde::Deserialize;
@@ -88,21 +94,42 @@ pub async fn begin(state: &AppState, actor: &str, upin: &str, reason: &str, pref
         "SELECT a.object_id, row_to_json(a)::jsonb AS rec, a.property_number, NULLIF(trim(a.archive_reason), '') AS archive_reason \
          FROM cadastre.parcel_attribute a WHERE a.upin = $1 ORDER BY (a.status = '0' OR a.status IS NULL) DESC, a.object_id DESC LIMIT 1")
         .bind(&upin).fetch_optional(&state.pool).await?;
-    if shape.archived {
+    // Pulled back over a live duplicate: those duplicates are retired at the commit.
+    let retires = if shape.archived { pull_back_retires(&state.pool, &upin).await? } else { Vec::new() };
+    if shape.archived && retires.is_empty() {
         if let Some(why) = attr.as_ref().and_then(|a| a.get::<Option<String>, _>("archive_reason")) {
             return Err(AppError::Conflict(format!("{upin} was archived on purpose ({why}): it is not brought back")));
+        }
+    }
+    // An untouched correction copy of a duplicate (Correct pressed on it before) goes: the
+    // duplicate is retired instead. A copy with changes is someone's work: refuse.
+    let mut drop_drafts: Vec<Uuid> = Vec::new();
+    for dup in &retires {
+        let copies: Vec<(Uuid, bool, Option<String>)> = sqlx::query_as(
+            "SELECT d.id, ST_Equals(d.geom, p.geom), w.name FROM cadastre.parcel d \
+             JOIN cadastre.parcel p ON p.parcel_number = d.parcel_number AND p.status = 'posted' \
+             LEFT JOIN cadastre.wf_job_instance w ON w.cadastre_job_id = d.job_id \
+             WHERE d.parcel_number = $1 AND d.status = 'draft'")
+            .bind(dup).fetch_all(&state.pool).await?;
+        for (id, untouched, job) in copies {
+            if !untouched {
+                return Err(AppError::Conflict(format!(
+                    "{upin} cannot be pulled back yet: {dup} (the live duplicate it replaces) has a correction with changes in {}. Commit or discard that first",
+                    job.unwrap_or_else(|| "another job".into()))));
+            }
+            drop_drafts.push(id);
         }
     }
     let file = attr.as_ref().and_then(|a| a.get::<Option<String>, _>("property_number"))
         .map(|f| f.split_whitespace().collect::<String>().to_uppercase()).filter(|f| !f.is_empty());
     let (job, name, created, txn) = file_job(state, actor, &upin, shape.job_id, file.as_deref(), prefer).await?;
-    let result = start(state, actor, job, &shape, &upin, attr.as_ref().map(|a| a.get::<Value, _>("rec")), &reason, txn.as_deref(), created).await;
+    let result = start(state, actor, job, &shape, &upin, attr.as_ref().map(|a| a.get::<Value, _>("rec")), &reason, txn.as_deref(), created, &retires, &drop_drafts).await;
     if result.is_err() && created {
         let _ = sqlx::query("DELETE FROM cadastre.wf_job_instance WHERE id = $1").bind(job).execute(&state.pool).await;
     }
     let (draft, task, beacons) = result?;
     Ok(json!({ "upin": upin, "parcel_id": draft, "job_instance_id": job, "job_name": name, "created": created, "resumed": false,
-               "reinstated": shape.archived, "transaction_number": txn, "reopened_at_task": task,
+               "reinstated": shape.archived, "retires": retires, "transaction_number": txn, "reopened_at_task": task,
                "beacons": beacons.iter().map(|(n, e, nn)| json!({ "number": n, "easting": e, "northing": nn })).collect::<Vec<_>>() }))
 }
 
@@ -150,7 +177,7 @@ pub async fn why_not_current(pool: &sqlx::PgPool, upin: &str) -> ApiResult<Optio
     let names = |v: &[&FileUpin]| v.iter().map(|u| u.upin.as_str()).collect::<Vec<_>>().join(", ");
     if !me.live {
         let live: Vec<&FileUpin> = others.iter().copied().filter(|u| u.live).collect();
-        if !live.is_empty() {
+        if !live.is_empty() && !(me.registry && !pull_back_retires(pool, upin).await?.is_empty()) {
             return Ok(Some(format!("it is an old UPIN of file {file}; the file's current UPIN is {}: correct that instead", names(&live))));
         }
         if !me.registry {
@@ -171,6 +198,75 @@ pub async fn why_not_current(pool: &sqlx::PgPool, upin: &str) -> ApiResult<Optio
         Some(held) => format!("file {file} has another live UPIN on the same land, {}, and the Registry holds that one: correct {} instead", held.upin, held.upin),
         None => format!("file {file} has several live UPINs on the same land ({upin}, {}) and the Registry holds none of them: retire the duplicate first", names(&dupes)),
     }))
+}
+
+/// Share of the larger shape two parcels must have in common to be the same plot drawn twice.
+pub const SAME_PLOT: f64 = 0.9;
+
+/// What pulling back `upin` retires: when the Registry holds `upin`, it has no live shape here,
+/// only an archived one, its file's live UPINs on the same plot (at least [`SAME_PLOT`] of the
+/// larger shape) that the Registry does not hold and that have no split / merge lineage. Empty
+/// when `upin` is not such a case.
+pub async fn pull_back_retires<'e, E: sqlx::PgExecutor<'e>>(ex: E, upin: &str) -> ApiResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "WITH me AS (SELECT p.geom FROM cadastre.parcel p WHERE p.parcel_number = $1 AND p.status = 'archived' \
+                     AND EXISTS (SELECT 1 FROM cadastre.registry_property r WHERE r.upin = $1) \
+                     AND NOT EXISTS (SELECT 1 FROM cadastre.parcel x WHERE x.parcel_number = $1 AND x.status = 'posted') \
+                     ORDER BY p.updated_at DESC LIMIT 1), \
+              f AS (SELECT DISTINCT upper(replace(a.property_number, ' ', '')) AS file FROM cadastre.parcel_attribute a \
+                    WHERE a.upin = $1 AND coalesce(trim(a.property_number), '') <> '') \
+         SELECT DISTINCT q.parcel_number FROM me, cadastre.parcel q \
+         JOIN cadastre.parcel_attribute a ON a.upin = q.parcel_number AND upper(replace(a.property_number, ' ', '')) IN (SELECT file FROM f) \
+         WHERE q.status = 'posted' AND q.parcel_number <> $1 AND q.geom && me.geom \
+           AND ST_Area(ST_Intersection(q.geom, me.geom)) >= $2 * greatest(ST_Area(q.geom), ST_Area(me.geom)) \
+           AND NOT EXISTS (SELECT 1 FROM cadastre.registry_property r WHERE r.upin = q.parcel_number) \
+           AND NOT EXISTS (SELECT 1 FROM cadastre.parcel_lineage l WHERE l.upin = q.parcel_number OR l.parent_upin = q.parcel_number) \
+         ORDER BY 1")
+        .bind(upin).bind(SAME_PLOT).fetch_all(ex).await?)
+}
+
+/// The live duplicates a job's pull-backs retire at its commit, as (duplicate, the UPIN pulled
+/// back in its place). `corrected`: the job's correcting UPINs ([`correcting_upins`]).
+pub async fn pulled_back_duplicates(conn: &mut sqlx::PgConnection, corrected: &[String]) -> ApiResult<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for u in corrected {
+        for d in pull_back_retires(&mut *conn, u).await? {
+            out.push((d, u.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// At the commit of a pull-back: each live duplicate leaves the fabric as archived, its attribute
+/// record stamped with the reason, and a retirement in the lineage (as Aumentum records one).
+pub async fn retire_duplicates(conn: &mut sqlx::PgConnection, id: i32, actor: &str, dups: &[(String, String)]) -> ApiResult<Vec<String>> {
+    let mut out = Vec::new();
+    for (dup, kept) in dups {
+        let reason = format!("Duplicate of {kept} (same plot; the Registry holds {kept}), retired when {kept} was pulled back in WF-{id}");
+        let ids: Vec<Uuid> = sqlx::query_scalar("UPDATE cadastre.parcel SET status = 'archived', updated_at = now() WHERE parcel_number = $1 AND status = 'posted' RETURNING id")
+            .bind(dup).fetch_all(&mut *conn).await?;
+        let Some(pid) = ids.first() else { continue };
+        // The Registry link is the kept UPIN's: its record takes the Registry property (as the
+        // Registry sync writes it) and the duplicate's link date; the duplicate is unlinked as
+        // Aumentum unlinks (LinkageStatus 0, the other link fields kept).
+        sqlx::query(
+            "UPDATE cadastre.parcel_attribute k SET lrs_id = r.su_id, linkage_status = 1, \
+               linkage_date = COALESCE(NULLIF(trim(k.linkage_date), ''), \
+                                       (SELECT d.linkage_date FROM cadastre.parcel_attribute d WHERE d.upin = $2 AND (d.status = '0' OR d.status IS NULL) \
+                                        AND NULLIF(trim(d.linkage_date), '') IS NOT NULL ORDER BY d.object_id DESC LIMIT 1), to_char(now(), 'YYYYMMDD')), \
+               archive_date = NULL, archive_reason = NULL, last_edit_date = now()::timestamp, updated_at = now() \
+             FROM (SELECT su_id FROM cadastre.registry_property WHERE upin = $1 ORDER BY su_id LIMIT 1) r \
+             WHERE k.upin = $1 AND (k.status = '0' OR k.status IS NULL)")
+            .bind(kept).bind(dup).execute(&mut *conn).await?;
+        sqlx::query("UPDATE cadastre.parcel_attribute SET archive_date = now()::timestamp, archive_reason = $2, linkage_status = 0, last_edit_date = now()::timestamp, updated_at = now() \
+                     WHERE upin = $1 AND (status = '0' OR status IS NULL)")
+            .bind(dup).bind(&reason).execute(&mut *conn).await?;
+        sqlx::query("INSERT INTO cadastre.parcel_lineage (parcel_id, upin, status, changed_to_history, reason, wf_job_instance_id, created_by, source) \
+                     VALUES ($1, $2, 0, now()::timestamp, $3, $4, $5, 'cadastre')")
+            .bind(pid).bind(dup).bind(&reason).bind(id).bind(actor).execute(&mut *conn).await?;
+        out.push(dup.clone());
+    }
+    Ok(out)
 }
 
 /// The committed shape, else one archived (by mistake) with nothing committed in its place.
@@ -257,9 +353,13 @@ async fn reopen_at_commit(tx: &mut sqlx::PgConnection, job: i32) -> ApiResult<i3
 /// The draft copy under the same UPIN, its attributes from the record (the record stays), and the
 /// job at its commit task. Returns (draft id, task, the old shape's beacons by coordinates).
 #[allow(clippy::too_many_arguments)]
-async fn start(state: &AppState, actor: &str, job: i32, shape: &Shape, upin: &str, rec: Option<Value>, reason: &str, txn: Option<&str>, created: bool)
-    -> ApiResult<(Uuid, i32, Vec<(String, f64, f64)>)> {
+async fn start(state: &AppState, actor: &str, job: i32, shape: &Shape, upin: &str, rec: Option<Value>, reason: &str, txn: Option<&str>, created: bool,
+    retires: &[String], drop_drafts: &[Uuid]) -> ApiResult<(Uuid, i32, Vec<(String, f64, f64)>)> {
     let mut tx = state.pool.begin().await?;
+    if !drop_drafts.is_empty() {
+        sqlx::query("DELETE FROM cadastre.parcel_draft_attribute WHERE parcel_id = ANY($1)").bind(drop_drafts).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM cadastre.parcel WHERE id = ANY($1) AND status = 'draft'").bind(drop_drafts).execute(&mut *tx).await?;
+    }
     let w = sqlx::query("SELECT cadastre_job_id, status FROM cadastre.wf_job_instance WHERE id = $1 FOR UPDATE").bind(job).fetch_one(&mut *tx).await?;
     let (cjob, was): (Option<Uuid>, i16) = (w.get(0), w.get(1));
     let cjob = match cjob {
@@ -294,7 +394,7 @@ async fn start(state: &AppState, actor: &str, job: i32, shape: &Shape, upin: &st
         "SELECT b.number, ST_X(b.geom), ST_Y(b.geom) FROM cadastre.parcel_corner pc JOIN cadastre.beacon b ON b.id = pc.beacon_id WHERE pc.parcel_id = $1 ORDER BY pc.seq")
         .bind(shape.id).fetch_all(&mut *tx).await?;
     audit::append(&mut tx, actor, "wf_reopened_for_correction", "wf_job_instance", Some(&job.to_string()), json!({
-        "upin": upin, "parcel_id": draft, "replaces": shape.id, "reinstated": shape.archived, "reason": reason, "was_status": was,
+        "upin": upin, "parcel_id": draft, "replaces": shape.id, "reinstated": shape.archived, "retires": retires, "dropped_copies": drop_drafts, "reason": reason, "was_status": was,
         "reopened_at_task": task, "transaction_number": txn, "job_created": created, "committed_in": if shape.job_id.is_some() { "cadastre" } else { "aumentum" },
     })).await?;
     tx.commit().await?;
