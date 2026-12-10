@@ -60,7 +60,9 @@ if ($ok) {
   Log "firewall rule '$RuleName': $why; (re)creating: TCP $Port in from $RemoteIp, all profiles$dry"
   if (-not $DryRun) {
     & netsh advfirewall firewall delete rule name="$RuleName" 2>&1 | Out-Null
-    $r = (& netsh advfirewall firewall add rule name="$RuleName" dir=in action=allow protocol=TCP localport=$Port remoteip=$RemoteIp profile=domain,private,public enable=yes 2>&1 | Out-String).Trim()
+    # Every argument quoted: unquoted, PowerShell reads profile=domain,private,public as an array and
+    # netsh got only profile=domain (10 Dec 2026).
+    $r = (& netsh advfirewall firewall add rule "name=$RuleName" "dir=in" "action=allow" "protocol=TCP" "localport=$Port" "remoteip=$RemoteIp" "profile=any" "enable=yes" 2>&1 | Out-String).Trim()
     Log "  netsh: $r"
   }
 }
