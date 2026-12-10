@@ -7,6 +7,10 @@
   UPIN checks) and never gives it back; connections of programs that died also stay. At 64 every
   UPIN lookup fails with "Object reference not set" (10 Nov, 18 Nov, 9 Dec 2026).
 
+  First, if ILS MultiCadastre Server is Stopped (it stops by itself, exit code 0, 8 and 10 Dec 2026),
+  it saves the recent System/Application events to C:\Scripts\logs\aumentum-stopped-*.txt and starts
+  it, unless C:\Scripts\aumentum-maintenance exists (create it while stopping it on purpose).
+
   Every run it sorts each gsrvr.exe by the program at the other end of its connection:
     docsvr   Aumentum's service                      - the leak
     dead     no program at the other end any more    - left by a crash
@@ -61,6 +65,40 @@ function RestartService {
     if (WaitState 'Running' 120) { break }
   }
   Log ("  '$Service' is {0}" -f (Svc).State)
+}
+
+# --- Aumentum service down? --------------------------------------------------------------------
+# It sometimes stops by itself with exit code 0 (8 and 10 Dec 2026), leaving .11 showing "Aumentum
+# Cadastre Server is not running" until someone runs sc start. Start it again, but first save what
+# the event logs say, to find out why. An admin who stops it on purpose creates the file
+# C:\Scripts\aumentum-maintenance (delete it afterwards) and the watchdog leaves it stopped.
+$svc = Svc
+if ($svc -and $svc.State -eq 'Stopped' -and $svc.StartMode -ne 'Disabled') {
+  if (Test-Path 'C:\Scripts\aumentum-maintenance') {
+    Log "'$Service' is Stopped; C:\Scripts\aumentum-maintenance exists, so left stopped."
+  } else {
+    Log ("'$Service' is Stopped (exit code {0}); starting it." -f $svc.ExitCode)
+    $ev = Join-Path $LogDir ("aumentum-stopped-{0}.txt" -f (Get-Date -Format 'yyyyMMdd-HHmm'))
+    $boot = [Management.ManagementDateTimeConverter]::ToDateTime((Get-WmiObject Win32_OperatingSystem).LastBootUpTime)
+    "Found stopped: $(Get-Date)   exit code: $($svc.ExitCode)   last boot: $boot" | Out-File $ev -Encoding UTF8
+    "`r`n--- Service Control Manager, last 2 days ---" | Out-File $ev -Append -Encoding UTF8
+    Get-EventLog System -Source 'Service Control Manager' -After (Get-Date).AddDays(-2) -ErrorAction SilentlyContinue |
+      Where-Object { $_.Message -match 'MultiCadastre|AUMENTUM|ArcSde|sde\b|MSSQL|SQL Server' } |
+      Format-List TimeGenerated, EventID, EntryType, Message | Out-File $ev -Append -Encoding UTF8 -Width 300
+    "`r`n--- Application errors and warnings, last 2 days ---" | Out-File $ev -Append -Encoding UTF8
+    Get-EventLog Application -EntryType Error, Warning -After (Get-Date).AddDays(-2) -ErrorAction SilentlyContinue |
+      Select-Object -First 100 |
+      Format-List TimeGenerated, Source, EventID, EntryType, Message | Out-File $ev -Append -Encoding UTF8 -Width 300
+    Log "  event logs saved to $ev"
+    if ($DryRun) { Log "  DRY RUN: would start '$Service'" }
+    else {
+      for ($try = 1; $try -le 3; $try++) {
+        & sc.exe start "$Service" 2>&1 | Out-Null
+        if (WaitState 'Running' 120) { break }
+      }
+      Log ("  '$Service' is {0}" -f (Svc).State)
+    }
+  }
 }
 
 # --- Who owns each gsrvr.exe -------------------------------------------------------------------

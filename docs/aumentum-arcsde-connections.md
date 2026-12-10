@@ -89,6 +89,15 @@ really were abandoned, or netstat does not show the client this way. So far, the
 acts as a full reset at 60. Once a day while it cannot see owners it saves the raw netstat lines
 to `C:\Scripts\logs\arcsde-watchdog-netstat-YYYYMMDD.txt`, to improve the detection.
 
+**Service stopped.** Before the connection check, each run looks at `ILS MultiCadastre Server`.
+If it is Stopped (it stopped by itself with exit code 0 on 8 and 10 Dec 2026, and .11 showed
+"Aumentum Cadastre Server is not running" until someone ran `sc start`), the watchdog saves the
+last 2 days of Service Control Manager and Application errors/warnings, plus the boot time, to
+`C:\Scripts\logs\aumentum-stopped-YYYYMMDD-HHMM.txt`, then starts the service. Downtime is at most
+~10 minutes. To stop it on purpose (maintenance), first create `C:\Scripts\aumentum-maintenance`
+(`type nul > C:\Scripts\aumentum-maintenance`) and delete it afterwards; otherwise the
+watchdog starts it again within 10 minutes. A Disabled service is left alone.
+
 Log: one line per run (`gsrvr 23 (docsvr 19, ArcMap 3, dead 1)`), plus every action, in
 `C:\Scripts\logs\arcsde-watchdog-YYYYMMDD.log`, kept 90 days.
 
