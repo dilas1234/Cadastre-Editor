@@ -1255,7 +1255,7 @@ pub async fn commit(State(state): State<AppState>, user: AuthUser, Path(id): Pat
     if !is_commit_task(&mut tx, cur).await? {
         return Err(AppError::Conflict("parcels are committed at the job's commit task (e.g. Commit Parcel)".into()));
     }
-    let c = commit_drafts(&mut tx, id, &req).await?;
+    let c = commit_drafts(&mut tx, id, &req, &actor.label).await?;
     let staff = staff_of(&state.pool, req.staff_sid, req.staff_name.as_deref()).await?;
     let who = committed_by(staff.as_deref(), &actor.label);
     audit::append(&mut tx, &who, "wf_commit", "wf_job_instance", Some(&id.to_string()), json!({ "parcel_numbers": c.numbers, "beacons_added": c.beacons_added, "beacon_notes": c.beacon_notes, "retired": c.retired, "corrected": c.corrected, "staff_name": staff, "staff_sid": req.staff_sid, "login": actor.label })).await?;
@@ -1278,7 +1278,7 @@ pub async fn commit(State(state): State<AppState>, user: AuthUser, Path(id): Pat
 /// mutations (parents retired, lineage, inherited attributes), then the UPINs. Enforces Aumentum's
 /// no-overlap rule (unless `editor.allow_overlap` = 1). The caller has already confirmed the job is
 /// at its commit task.
-async fn commit_drafts(tx: &mut sqlx::PgConnection, id: i32, req: &crate::routes::wfbeacons::WfCommitRequest) -> ApiResult<Committed> {
+async fn commit_drafts(tx: &mut sqlx::PgConnection, id: i32, req: &crate::routes::wfbeacons::WfCommitRequest, actor: &str) -> ApiResult<Committed> {
     let job_id: Option<uuid::Uuid> = sqlx::query_scalar("SELECT cadastre_job_id FROM cadastre.wf_job_instance WHERE id = $1").bind(id).fetch_one(&mut *tx).await?;
     let job_id = job_id.ok_or_else(|| AppError::Conflict("the job has no parcels to commit".into()))?;
     let drafts: i64 = sqlx::query_scalar("SELECT count(*) FROM cadastre.parcel WHERE job_id = $1 AND status = 'draft'").bind(job_id).fetch_one(&mut *tx).await?;
@@ -1291,8 +1291,12 @@ async fn commit_drafts(tx: &mut sqlx::PgConnection, id: i32, req: &crate::routes
     // corners come off before the beacons are matched (beacons kept in place keep their numbers).
     let corrected = crate::routes::correction::correcting_upins(&mut *tx, job_id, &mutated).await?;
     let tol = crate::routes::wfbeacons::tolerance(&mut *tx).await?;
-    crate::routes::correction::release_corners(&mut *tx, job_id, &corrected, tol).await?;
-    let not_overlaps: Vec<String> = mutated.iter().chain(corrected.iter()).cloned().collect();
+    // Pull-backs: the live duplicates they replace leave the fabric with the commit.
+    let pulled_back = crate::routes::correction::pulled_back_duplicates(&mut *tx, &corrected).await?;
+    let mut released: Vec<String> = corrected.clone();
+    released.extend(pulled_back.iter().map(|p| p.0.clone()));
+    crate::routes::correction::release_corners(&mut *tx, job_id, &released, tol).await?;
+    let not_overlaps: Vec<String> = mutated.iter().chain(released.iter()).cloned().collect();
     // Beacons first: a corner taking an adjoining beacon's position changes the parcel's shape.
     let beacons = crate::routes::wfbeacons::apply(&mut *tx, job_id, req).await?;
     let allow_overlap: Option<String> = sqlx::query_scalar("SELECT value FROM cadastre.app_setting WHERE key = 'editor.allow_overlap'").fetch_optional(&mut *tx).await?;
@@ -1315,8 +1319,9 @@ async fn commit_drafts(tx: &mut sqlx::PgConnection, id: i32, req: &crate::routes
         }
     }
     // Mutations: parents leave the active fabric before their successors take UPINs.
-    let retired = crate::routes::mutations::retire_parents(&mut *tx, id).await?;
+    let mut retired = crate::routes::mutations::retire_parents(&mut *tx, id).await?;
     crate::routes::correction::supersede(&mut *tx, job_id, &corrected).await?;
+    retired.extend(crate::routes::correction::retire_duplicates(&mut *tx, id, actor, &pulled_back).await?);
     let posted = crate::routes::jobs::post_drafts_with_ids(&mut *tx, job_id).await?;
     crate::routes::mutations::finalise(&mut *tx, id, &posted).await?;
     let numbers: Vec<String> = posted.into_iter().map(|(_, n)| n).collect();
@@ -1497,7 +1502,7 @@ pub async fn finish(State(state): State<AppState>, user: AuthUser, Path(id): Pat
     if !wfengine::may_act(&task_permitted(&mut tx, current).await?, &actor.sids, actor.admin) {
         return Err(AppError::Forbidden(format!("{} may not commit this job", actor.label)));
     }
-    let c = commit_drafts(&mut tx, id, &crate::routes::wfbeacons::WfCommitRequest { beacons: req.beacons.clone(), staff_name: req.staff_name.clone(), staff_sid: req.staff_sid }).await?;
+    let c = commit_drafts(&mut tx, id, &crate::routes::wfbeacons::WfCommitRequest { beacons: req.beacons.clone(), staff_name: req.staff_name.clone(), staff_sid: req.staff_sid }, &actor.label).await?;
     let numbers = c.numbers;
     let staff = staff_of(&state.pool, req.staff_sid, req.staff_name.as_deref()).await?;
     let who = committed_by(staff.as_deref(), &actor.label);
