@@ -6,7 +6,7 @@
 #   */2 * * * * /home/plagis/Desktop/Cadastre-Editor/scripts/watchdog-server.sh
 #
 #   scripts/watchdog-server.sh            # one check (what cron runs)
-#   scripts/watchdog-server.sh --status   # show the last checks and restarts
+#   scripts/watchdog-server.sh --status   # when it last checked and what it found, and its log
 #
 # A check fails when /health (the process) or /ready (its database) does not answer within 10 s.
 # After 3 failures in a row (about 6 minutes) the last 300 journal lines are kept in
@@ -30,7 +30,16 @@ RESTART_WINDOW=$((6 * 3600))
 GRACE_AFTER_START=180
 
 if [[ "${1:-}" == --status ]]; then
-  tail -n 30 "$LOG" 2>/dev/null || echo "no log yet: $LOG"
+  # Written by every run, healthy or not: says whether cron is running the watchdog at all.
+  if { read -r at what < "$STATE/last-run"; } 2>/dev/null; then
+    age=$(( $(date +%s) - at ))
+    echo "last check: $(date -d "@$at" '+%F %T') ($(( age / 60 )) min $(( age % 60 )) s ago): $what"
+    (( age <= 300 )) || echo "WARNING: no check for over 5 minutes: is it in root's crontab? (sudo crontab -l)"
+  else
+    echo "WARNING: the watchdog has not run since the last reboot: is it in root's crontab? (sudo crontab -l)"
+  fi
+  if [[ -s "$LOG" ]]; then echo "--- last log lines ($LOG)"; tail -n 30 "$LOG"
+  else echo "no failures or restarts logged ($LOG)"; fi
   exit 0
 fi
 [[ -z "${1:-}" ]] || { sed -n '2,19p' "$0"; exit 2; }
@@ -38,15 +47,16 @@ fi
 
 mkdir -p "$LOG_DIR" "$STATE"
 log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+seen() { echo "$(date +%s) $*" > "$STATE/last-run"; }   # for --status
 
 # One run at a time.
 exec 9> "$STATE/lock"
 flock -n 9 || exit 0
 
-[[ -e "$UNIT_FILE" ]] || { log "no $UNIT on this host: nothing to watch"; exit 0; }
+[[ -e "$UNIT_FILE" ]] || { seen "no $UNIT on this host"; log "no $UNIT on this host: nothing to watch"; exit 0; }
 
 # A deploy in progress stops and starts the server itself.
-if pgrep -f 'scripts/(restart-server|install-service)\.sh' >/dev/null; then exit 0; fi
+if pgrep -f 'scripts/(restart-server|install-service)\.sh' >/dev/null; then seen "skipped: a deploy is running"; exit 0; fi
 
 state=$(systemctl show "$UNIT" -p ActiveState --value)
 if [[ "$state" != active ]]; then
@@ -55,13 +65,14 @@ if [[ "$state" != active ]]; then
     log "service is $state: left to systemd / the admin, not restarted by the watchdog"
   fi
   echo "$state" > "$STATE/last-state"; echo 0 > "$STATE/fails"
+  seen "service is $state: left alone"
   exit 0
 fi
 echo active > "$STATE/last-state"
 
 started=$(systemctl show "$UNIT" -p ActiveEnterTimestampMonotonic --value)
 now_mono=$(awk '{printf "%d", $1 * 1000000}' /proc/uptime)
-if (( started > 0 && (now_mono - started) / 1000000 < GRACE_AFTER_START )); then exit 0; fi
+if (( started > 0 && (now_mono - started) / 1000000 < GRACE_AFTER_START )); then seen "skipped: service started under $GRACE_AFTER_START s ago"; exit 0; fi
 
 bind=$(sed -nE "s/^CADASTRE_BIND=['\"]?([^'\"]*)['\"]?$/\1/p" "$ENV_FILE")
 health=$(health_url "$bind")
@@ -78,11 +89,13 @@ fails=$(cat "$STATE/fails" 2>/dev/null || echo 0)
 if [[ -z "$problem" ]]; then
   (( fails == 0 )) || log "answering again after $fails failed check(s)"
   echo 0 > "$STATE/fails"
+  seen "ok (/health and /ready answered)"
   exit 0
 fi
 
 fails=$((fails + 1))
 echo "$fails" > "$STATE/fails"
+seen "FAILED ($fails in a row): $problem"
 log "check failed ($fails in a row, restart at $FAILS_BEFORE_RESTART): $problem"
 (( fails >= FAILS_BEFORE_RESTART )) || exit 0
 
