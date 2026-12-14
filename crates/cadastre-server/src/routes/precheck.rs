@@ -9,6 +9,7 @@
 //! | `title`          | a title on the land: a parcel there linked to a Registry property, or the job's Registry property already holding a UPIN | fail |
 //! | `transaction`    | the job's Registry transaction is still Active                             | fail   |
 //! | `near_miss`      | gaps under 10 cm against committed neighbours                              | warn   |
+//! | `long_side`      | sides over 1 km: a corner with a mistyped Easting or Northing (PL36233, 14 Dec 2026: one Easting 10 km out) | warn |
 //! | `near_corner`    | sketch corners 5 mm to 15 cm from a committed neighbour's corner (the same beacon typed differently?), with the fix | warn |
 //!
 //! An overlap counts only when it is wider than `editor.overlap_min_width_m` (5 cm): a thinner one
@@ -62,6 +63,10 @@ const NEAR_MISS_M: f64 = 0.10;
 /// A sketch corner this close (m) to a committed neighbour's corner, but not on it, is probably
 /// the same beacon typed a little differently.
 const NEAR_CORNER_M: f64 = 0.15;
+/// A side longer than this (m) is almost always a corner with a mistyped coordinate: on 14 Dec
+/// 2026 PL36233's sketch had one Easting about 10 km too large, and the check named 41 Aumentum
+/// parcels and 28 titles along a thin spike running east, but not the corner.
+const LONG_SIDE_M: f64 = 1000.0;
 /// Closer than this (m) the corner is on the beacon (plan coordinates to mm against stored ones).
 const ON_CORNER_M: f64 = 0.005;
 
@@ -82,7 +87,7 @@ pub struct CornerFix {
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PrecheckItem {
-    /// `fabric_overlap`, `aumentum`, `drop_point`, `title`, `transaction`, `near_miss`.
+    /// `shape`, `long_side`, `fabric_overlap`, `aumentum`, `drop_point`, `title`, `transaction`, `near_miss`, `near_corner`, `pull_back`.
     pub check: String,
     pub label: String,
     /// `pass`, `warn`, `fail` or `skipped`.
@@ -369,6 +374,30 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
         items.push(item("shape", "Shape", "fail",
             format!("{d}. A corner is out of order or typed twice: fix the corner list (Edit Sketch Properties) and check again."),
             crossings.iter().filter_map(|c| c.0.clone()).collect()));
+    }
+
+    // 0b. Sides over a kilometre: name the corner that is out of place, before the overlaps it causes.
+    let rings: Vec<(Option<String>, Vec<[f64; 2]>)> = if vertices.len() >= 3 {
+        vec![(None, vertices.to_vec())]
+    } else if let Some(j) = cadastre_job {
+        let rows: Vec<(Option<String>, Vec<f64>, Vec<f64>)> = sqlx::query_as(
+            "SELECT p.parcel_number, array_agg(ST_X(pt.geom) ORDER BY pt.path), array_agg(ST_Y(pt.geom) ORDER BY pt.path) \
+             FROM cadastre.parcel p, ST_Dump(ST_Multi(p.geom)) poly, ST_DumpPoints(ST_ExteriorRing(poly.geom)) pt \
+             WHERE p.job_id = $1 AND p.status = 'draft' AND ($2::uuid IS NULL OR p.id <> $2) \
+             GROUP BY p.id, p.parcel_number, poly.path")
+            .bind(j).bind(editing_id).fetch_all(&mut *conn).await?;
+        rows.into_iter().map(|(u, es, ns)| (u, es.into_iter().zip(ns).map(|(e, n)| [e, n]).collect())).collect()
+    } else {
+        Vec::new()
+    };
+    let long: Vec<String> = rings.iter().flat_map(|(u, ring)| {
+        long_sides(ring).into_iter().map(move |d| format!("{}{d}", u.as_ref().map(|u| format!("{u}: ")).unwrap_or_default()))
+    }).collect();
+    if !long.is_empty() {
+        items.push(item("long_side", "Long side", "warn",
+            format!("{}. A side over {:.0} km is usually a mistyped coordinate: check it against the survey plan (Edit Sketch Properties). Any overlap below may come from it.",
+                long.join("; "), LONG_SIDE_M / 1000.0),
+            rings.iter().filter_map(|r| r.0.clone()).collect()));
     }
 
     let width = overlap_min_width(&mut conn).await?;
@@ -755,9 +784,65 @@ pub async fn last_confirmation(State(state): State<AppState>, Path(id): Path<i32
     v.map(Json).ok_or_else(|| AppError::NotFound(format!("no Registry confirmation for job {id} yet")))
 }
 
+/// Sides of a ring (corners in order, closed or not) longer than `LONG_SIDE_M`, grouped by the
+/// corner that is out of place: of a side's two ends, the one farther from the median corner (one
+/// mistyped corner makes two long sides, both ending at it). Corners are numbered from 1, as in
+/// Edit Sketch Properties; the coordinate named is the one that is off the most.
+fn long_sides(ring: &[[f64; 2]]) -> Vec<String> {
+    let mut n = ring.len();
+    if n > 1 && ring[0] == ring[n - 1] { n -= 1; }
+    if n < 3 { return Vec::new(); }
+    let v = &ring[..n];
+    let median = |k: usize| { let mut xs: Vec<f64> = v.iter().map(|p| p[k]).collect(); xs.sort_by(f64::total_cmp); xs[n / 2] };
+    let (me, mn) = (median(0), median(1));
+    let off = |p: [f64; 2]| (p[0] - me).hypot(p[1] - mn);
+    let km = |m: f64| format!("{:.2} km", m / 1000.0);
+    // (suspect corner, its sides)
+    let mut found: Vec<(usize, Vec<String>)> = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let len = (v[j][0] - v[i][0]).hypot(v[j][1] - v[i][1]);
+        if len <= LONG_SIDE_M { continue; }
+        let k = if off(v[i]) >= off(v[j]) { i } else { j };
+        let side = format!("{}-{} {}", i + 1, j + 1, km(len));
+        match found.iter_mut().find(|f| f.0 == k) {
+            Some(f) => f.1.push(side),
+            None => found.push((k, vec![side])),
+        }
+    }
+    found.into_iter().map(|(k, sides)| {
+        let p = v[k];
+        let coord = if (p[0] - me).abs() >= (p[1] - mn).abs() { "Easting" } else { "Northing" };
+        format!("corner {} (E {:.3}, N {:.3}) is {} from the other corners (side{} {}): check its {coord}",
+            k + 1, p[0], p[1], km(off(p)), if sides.len() > 1 { "s" } else { "" }, sides.join(", "))
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{classify_aumentum_hit, live_aumentum_parcels, AumentumHit};
+    use super::{classify_aumentum_hit, live_aumentum_parcels, long_sides, AumentumHit};
+
+    #[test]
+    fn a_mistyped_easting_names_its_corner() {
+        // PL36233 (14 Dec 2026): about 72 x 76 m, with corner 3's Easting typed 492… for 482….
+        let good = [[482407.611, 1092623.104], [482479.404, 1092625.0], [482478.0, 1092698.937], [482410.0, 1092697.0]];
+        assert!(long_sides(&good).is_empty(), "a normal plot has no long side");
+        let mut bad = good.to_vec();
+        bad[2][0] += 10_000.0;
+        let d = long_sides(&bad);
+        assert_eq!(d.len(), 1, "both long sides end at one corner: one message, {d:?}");
+        assert!(d[0].starts_with("corner 3 (E 492478.000, N 1092698.937)"), "{}", d[0]);
+        assert!(d[0].contains("sides 2-3 ") && d[0].contains("3-4 ") && d[0].ends_with("check its Easting"), "{}", d[0]);
+        // Closed rings (as stored) and a wrong Northing on the first corner.
+        let mut closed = good.to_vec();
+        closed[0][1] -= 5_000.0;
+        closed.push(closed[0]);
+        let d = long_sides(&closed);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].starts_with("corner 1 ") && d[0].contains("sides 1-2 ") && d[0].contains(", 4-1 ") && d[0].ends_with("check its Northing"), "{}", d[0]);
+        // Too few corners: nothing to say.
+        assert!(long_sides(&[[0.0, 0.0], [5000.0, 0.0], [0.0, 0.0]]).is_empty());
+    }
 
     #[test]
     fn historic_and_archived_aumentum_parcels_are_not_on_the_land() {
