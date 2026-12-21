@@ -416,7 +416,14 @@ pub async fn run(state: &AppState, id: Option<i32>, vertices: &[[f64; 2]], editi
         item("fabric_overlap", "Overlap with this Cadastre", "pass", format!("No committed parcel is overlapped.{}", sliver_note(&slivers, width)), vec![])
     } else {
         let d = ours.iter().take(6).map(|(u, a)| format!("{u} ({a:.2} m²)")).collect::<Vec<_>>().join(", ");
-        item("fabric_overlap", "Overlap with this Cadastre", "fail", format!("The parcel overlaps {d}."), our_upins.clone())
+        // A plot sold out of an existing parcel reads as an overlap: it is a subdivision, not new
+        // land. Point the officer at it (the editor offers a one-click Subdivide of the parent).
+        let subdivide = if our_upins.len() == 1 {
+            format!(" If this plot was carved out of {0} (a part of it was sold), subdivide {0} instead of committing this as new land.", our_upins[0])
+        } else {
+            " If this plot was carved out of one of these (a part sold), subdivide that parcel instead of committing this as new land.".to_string()
+        };
+        item("fabric_overlap", "Overlap with this Cadastre", "fail", format!("The parcel overlaps {d}.{subdivide}"), our_upins.clone())
     });
 
     // 2 + 3. Aumentum's live parcels: overlap, and whether the plot's position is already digitised there.

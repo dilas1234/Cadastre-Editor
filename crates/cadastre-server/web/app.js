@@ -4423,10 +4423,14 @@ async function runPrecheck(utm) {
   // Corners a few cm off a neighbour's beacon: offer to put them on it, then check again.
   const fixes = report.items.flatMap((i) => i.fixes || []);
   const fixBtn = fixes.length ? [{ label: `Use the neighbour's beacon${fixes.length > 1 ? "s" : ""} (${fixes.length} corner${fixes.length > 1 ? "s" : ""})`, value: "fix" }] : [];
+  // Overlap with an existing fabric parcel: offer to subdivide it (the plot was sold out of it).
+  const overlapFail = report.items.find((i) => i.check === "fabric_overlap" && i.result === "fail");
+  const subBtn = (overlapFail ? overlapFail.upins || [] : []).slice(0, 3).map((u) => ({ label: `Subdivide ${u}…`, value: `sub:${u}` }));
   const buttons = report.ok
-    ? [{ label: "Back to sketch", value: false, cancel: true }, ...fixBtn, { label: "Continue…", value: true, primary: true }]
-    : [{ label: "Back to sketch", value: false, cancel: true, primary: !fixes.length }, ...fixBtn.map((b) => ({ ...b, primary: true }))];
+    ? [{ label: "Back to sketch", value: false, cancel: true }, ...fixBtn, ...subBtn, { label: "Continue…", value: true, primary: true }]
+    : [{ label: "Back to sketch", value: false, cancel: true, primary: !fixes.length && !subBtn.length }, ...fixBtn.map((b) => ({ ...b, primary: true })), ...subBtn.map((b) => ({ ...b, primary: true }))];
   const go = await uiDialog({ title: "System Check", message: body, kind: report.ok ? "warn" : "error", width: 720, buttons });
+  if (typeof go === "string" && go.startsWith("sub:")) { startSubdivision(go.slice(4)); return false; }
   if (go === "fix") {
     let moved = 0;
     for (const f of fixes) {
@@ -4856,6 +4860,18 @@ async function mutationSplit() {
   const line = { type: "LineString", coordinates: edit.verts.map((v) => [...v]) };
   edit.splitMode = false;
   await recordMutation({ kind, upins: u, line }, (r) => `${MUTATION_LABEL[kind]} of ${u[0]} recorded: ${r.drafts.length} new parcels (drafts). They replace it when the job's parcels are committed.`);
+}
+// From the System Check: this sketch overlaps an existing fabric parcel because part of that
+// parcel was sold off it (a subdivision), not new land. Select the parent and start a Separation,
+// so the parent is subdivided — the sold part becomes a new parcel and the rest can keep the
+// parent's UPIN and Registry link — instead of committing a new parcel over an existing title.
+function startSubdivision(upin) {
+  if (!needWorkflowJob()) return;
+  const f = state.parcels.features.find((x) => x.properties.parcel_number === upin);
+  if (!f) { uiAlert(`Select ${upin} on the map (Select tool), then Editor → Separate Selected Parcel. It is not loaded for one-click subdivision here.`); return; }
+  selectFeatures([f.properties.id], false);
+  startSplitLine("separate");
+  notify(`Subdividing ${upin}: sketch the dividing line across it, then Finish Sketch. One part can keep ${upin} (and its Registry link); the sold-off part gets a new UPIN.`);
 }
 async function mutationMerge() {
   const u = selectedUpins();
