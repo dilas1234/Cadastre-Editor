@@ -41,7 +41,10 @@ Either way the **Subdivide Parcel** form opens.
    - **Land kept** — prefilled with BP224's *current* corners. Edit the corners that moved so it
      becomes the seller's remainder (its re-surveyed boundary). This part keeps BP224.
    - **Land sold** — key PL69097's surveyed corners (the plot sold).
-   - The two parts **may not overlap** — the form refuses it if they do. Leave no gap between them.
+   - The two parts **may not overlap**, and together they must **cover the parcel** — Subdivide
+     refuses an overlap, and refuses a gap that leaves a whole patch of the land out (a small margin
+     is allowed for re-surveyed corners). Make the land kept and the land sold meet along the sale
+     boundary.
 2. Click **Subdivide.** Both parts are created as drafts of the job, the land kept is set to keep
    **BP224** (its UPIN and Registry link) by default, and the job area grows to cover BP224
    automatically — you do **not** need to resize it.
@@ -65,6 +68,7 @@ Either way the **Subdivide Parcel** form opens.
 | Message | What to do |
 |---|---|
 | *the parts overlap each other …* | The land kept and the land sold overlap. Fix the coordinates so they meet along the sale boundary without overlapping, then Subdivide again. |
+| *the parts leave … m² of the parcel uncovered* | A patch of the land is in neither part. Extend the land kept and/or the land sold so together they cover the whole parcel, then Subdivide again. |
 | *the coordinates could not be read* | Each line must be `E N` — two numbers (easting then northing, metres). Remove beacon names and headers. |
 | *BP224 is already being mutated in …* | Another job already has a pending split/merge on BP224. Finish or cancel that first. |
 | It was not really a subdivision (wrong spot) | Cancel the subdivision in the Mutations panel and re-digitise in the correct place. |

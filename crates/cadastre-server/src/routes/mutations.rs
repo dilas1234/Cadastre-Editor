@@ -127,9 +127,10 @@ async fn editing_job(conn: &mut sqlx::PgConnection, id: i32) -> ApiResult<Uuid> 
 }
 
 /// A separation's parts given as polygons (subdivide by re-surveyed coordinates). Each must be a
-/// valid polygon, and — the tiling guard — they must not overlap each other, so the land kept and
-/// the land sold are not registered over the same ground. Returns the parts as GeoJSON strings.
-async fn separation_parts(tx: &mut sqlx::PgConnection, shapes: &[serde_json::Value]) -> ApiResult<Vec<String>> {
+/// valid polygon; the tiling guard then checks that they do not **overlap** each other (the same
+/// ground registered twice) and that together they **cover** the parcel (no large patch of the land
+/// left out). A margin is allowed for re-surveyed corners. Returns the parts as GeoJSON strings.
+async fn separation_parts(tx: &mut sqlx::PgConnection, parent: &str, shapes: &[serde_json::Value]) -> ApiResult<Vec<String>> {
     let parts: Vec<String> = shapes.iter().map(|s| s.to_string()).collect();
     let bad: Option<i64> = sqlx::query_scalar(
         "SELECT i FROM unnest($1::text[]) WITH ORDINALITY AS u(g, i) \
@@ -154,6 +155,24 @@ async fn separation_parts(tx: &mut sqlx::PgConnection, shapes: &[serde_json::Val
     .await?;
     if overlap.unwrap_or(0.0) > 0.01 {
         return Err(AppError::BadRequest("the parts overlap each other: the land kept and the land sold must divide the parcel with no overlap".into()));
+    }
+    // Gap guard: the parts must cover the parcel. Area of the parcel left uncovered by their union;
+    // a margin (5% of the parcel, at least 0.5 m²) is allowed for re-surveyed corners, so only a
+    // whole patch of land left out fails.
+    let (parent_area, uncovered): (f64, f64) = sqlx::query_as(
+        "SELECT ST_Area(p), ST_Area(ST_Difference(p, u)) FROM ( \
+            SELECT ST_SetSRID(ST_GeomFromGeoJSON($1), 32632) AS p, \
+                   ST_UnaryUnion(ST_Collect(ST_SetSRID(ST_GeomFromGeoJSON(g), 32632))) AS u \
+            FROM unnest($2::text[]) AS g) s",
+    )
+    .bind(parent)
+    .bind(&parts)
+    .fetch_one(&mut *tx)
+    .await?;
+    if uncovered > 0.5 && uncovered > 0.05 * parent_area {
+        return Err(AppError::BadRequest(format!(
+            "the parts leave {uncovered:.1} m² of the parcel uncovered: the land kept and the land sold must together cover it (check where they meet)"
+        )));
     }
     Ok(parts)
 }
@@ -263,7 +282,7 @@ pub async fn create(
         Some(6) => {
             let shapes = req.shapes.as_ref().filter(|s| s.len() >= 2)
                 .ok_or_else(|| AppError::BadRequest("a separation needs a line across the parcel, or the coordinates of its parts".into()))?;
-            separation_parts(&mut tx, shapes).await?
+            separation_parts(&mut tx, &parents[0].3, shapes).await?
         }
         // A split always needs a line.
         Some(1) => return Err(AppError::BadRequest("a split needs a line across the parcel".into())),
