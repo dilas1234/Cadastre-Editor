@@ -139,6 +139,9 @@ fn hint(f: &Failure) -> Option<String> {
     if f.stage == "lookup" && d.contains("no answer to the upin lookup") {
         return Some(format!("This server reached Aumentum and signed in, but the lookup never answered: Aumentum is waiting on its geodatabase. {FREE_ARCSDE}"));
     }
+    if f.stage == "lookup" && d.contains("connection not open") {
+        return Some(format!("Aumentum signed in but its geodatabase connection is closed (an ArcSDE ODBC connection to sde.sde.GDB_Items), usually because ArcSDE is out of connections. {FREE_ARCSDE}"));
+    }
     match f.stage {
         "settings" => Some("Set CADASTRE_MC_SERVICE_USER / CADASTRE_MC_SERVICE_PASSWORD in this server's settings and restart it.".into()),
         "unreachable" | "timeout" => Some("Check that this server can reach Aumentum's job service (network, firewall, IIS on the Aumentum server).".into()),
@@ -441,6 +444,7 @@ mod tests {
         let f = Failure::new("sign-in", Some("No such host is known".into()), String::new());
         assert!(hint(&f).is_some_and(|h| h.contains("CADASTRE_OUTBOUND_ADDR")));
         assert!(hint(&Failure::new("lookup", Some("Object reference not set to an instance of an object".into()), String::new())).is_some_and(|h| h.contains("ArcSDE")));
+        assert!(hint(&Failure::new("lookup", Some("Underlying DBMS error [[Microsoft][ODBC Driver Manager] Connection not open] [sde.sde.GDB_Items]".into()), String::new())).is_some_and(|h| h.contains("ArcSDE")));
         assert!(hint(&Failure::new("lookup", Some("Timeout expired".into()), String::new())).is_none());
         let full = hint(&Failure::new("lookup", Some("no answer to the UPIN lookup".into()), String::new())).unwrap();
         assert!(full.contains("taskkill /f /im gsrvr.exe") && full.contains("ILS MultiCadastre Server") && !full.contains("esri_sde"));
