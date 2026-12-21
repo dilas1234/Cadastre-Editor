@@ -7,9 +7,12 @@
   UPIN checks) and never gives it back; connections of programs that died also stay. At 64 every
   UPIN lookup fails with "Object reference not set" (10 Nov, 18 Nov, 9 Dec 2026).
 
-  First, if ILS MultiCadastre Server is Stopped (it stops by itself, exit code 0, 8 and 10 Dec 2026),
-  it saves the recent System/Application events to C:\Scripts\logs\aumentum-stopped-*.txt and starts
-  it, unless C:\Scripts\aumentum-maintenance exists (create it while stopping it on purpose).
+  First, it makes sure the three services the lookup depends on are Running, in order: SQL Server
+  (MSSQL$PRODUCTIONMC), ArcSDE (sde), and Aumentum (ILS MultiCadastre Server). Aumentum stops by
+  itself (exit code 0, 8 and 10 Dec 2026), and "Connection not open ... sde.sde.GDB_Items"
+  (21 Dec 2026) is the ArcSDE->SQL link, so sde and SQL are watched too. A Stopped one is started
+  after saving the recent System/Application events to C:\Scripts\logs\service-stopped-*.txt, unless
+  it is Disabled or C:\Scripts\aumentum-maintenance exists (create it while stopping on purpose).
 
   Every run it sorts each gsrvr.exe by the program at the other end of its connection:
     docsvr   Aumentum's service                      - the leak
@@ -31,16 +34,18 @@ param(
   [int]$DeadMinutes = 30,
   [switch]$DryRun,
   [string]$LogDir = 'C:\Scripts\logs',
-  [string]$Service = 'ILS MultiCadastre Server'
+  [string]$Service = 'ILS MultiCadastre Server',
+  [string]$SdeService = 'sde',
+  [string]$DbService = 'MSSQL$PRODUCTIONMC'
 )
 $ErrorActionPreference = 'Continue'
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 $log = Join-Path $LogDir ("arcsde-watchdog-{0}.log" -f (Get-Date -Format 'yyyyMMdd'))
 function Log([string]$s) { $line = "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $s; Write-Host $line; $line | Out-File $log -Append -Encoding UTF8 }
-function Svc { Get-WmiObject Win32_Service -Filter ("Name='{0}'" -f $Service) }
-function WaitState([string]$want, [int]$secs) {
-  for ($i = 0; $i -lt $secs; $i += 5) { if ((Svc).State -eq $want) { return $true }; Start-Sleep 5 }
-  return ((Svc).State -eq $want)
+function Svc([string]$name = $Service) { Get-WmiObject Win32_Service -Filter ("Name='{0}'" -f ($name -replace "'", "''")) }
+function WaitState([string]$want, [int]$secs, [string]$name = $Service) {
+  for ($i = 0; $i -lt $secs; $i += 5) { if ((Svc $name).State -eq $want) { return $true }; Start-Sleep 5 }
+  return ((Svc $name).State -eq $want)
 }
 # Not named Kill: on Windows PowerShell `kill` is an alias of Stop-Process, and aliases win over
 # functions (9 Dec 2026: the dry run called Stop-Process).
@@ -67,39 +72,49 @@ function RestartService {
   Log ("  '$Service' is {0}" -f (Svc).State)
 }
 
-# --- Aumentum service down? --------------------------------------------------------------------
-# It sometimes stops by itself with exit code 0 (8 and 10 Dec 2026), leaving .11 showing "Aumentum
-# Cadastre Server is not running" until someone runs sc start. Start it again, but first save what
-# the event logs say, to find out why. An admin who stops it on purpose creates the file
-# C:\Scripts\aumentum-maintenance (delete it afterwards) and the watchdog leaves it stopped.
-$svc = Svc
-if ($svc -and $svc.State -eq 'Stopped' -and $svc.StartMode -ne 'Disabled') {
-  if (Test-Path 'C:\Scripts\aumentum-maintenance') {
-    Log "'$Service' is Stopped; C:\Scripts\aumentum-maintenance exists, so left stopped."
-  } else {
-    Log ("'$Service' is Stopped (exit code {0}); starting it." -f $svc.ExitCode)
-    $ev = Join-Path $LogDir ("aumentum-stopped-{0}.txt" -f (Get-Date -Format 'yyyyMMdd-HHmm'))
-    $boot = [Management.ManagementDateTimeConverter]::ToDateTime((Get-WmiObject Win32_OperatingSystem).LastBootUpTime)
-    "Found stopped: $(Get-Date)   exit code: $($svc.ExitCode)   last boot: $boot" | Out-File $ev -Encoding UTF8
-    "`r`n--- Service Control Manager, last 2 days ---" | Out-File $ev -Append -Encoding UTF8
-    Get-EventLog System -Source 'Service Control Manager' -After (Get-Date).AddDays(-2) -ErrorAction SilentlyContinue |
-      Where-Object { $_.Message -match 'MultiCadastre|AUMENTUM|ArcSde|sde\b|MSSQL|SQL Server' } |
-      Format-List TimeGenerated, EventID, EntryType, Message | Out-File $ev -Append -Encoding UTF8 -Width 300
-    "`r`n--- Application errors and warnings, last 2 days ---" | Out-File $ev -Append -Encoding UTF8
-    Get-EventLog Application -EntryType Error, Warning -After (Get-Date).AddDays(-2) -ErrorAction SilentlyContinue |
-      Select-Object -First 100 |
-      Format-List TimeGenerated, Source, EventID, EntryType, Message | Out-File $ev -Append -Encoding UTF8 -Width 300
-    Log "  event logs saved to $ev"
-    if ($DryRun) { Log "  DRY RUN: would start '$Service'" }
-    else {
-      for ($try = 1; $try -le 3; $try++) {
-        & sc.exe start "$Service" 2>&1 | Out-Null
-        if (WaitState 'Running' 120) { break }
-      }
-      Log ("  '$Service' is {0}" -f (Svc).State)
-    }
+# --- Services the UPIN lookup depends on down? -------------------------------------------------
+# The lookup needs SQL Server (the data), ArcSDE / sde (serves it), and Aumentum (answers), so all
+# three are watched, in that dependency order. Aumentum's own service stops by itself with exit code
+# 0 (8 and 10 Dec 2026), leaving .11 showing "Aumentum Cadastre Server is not running"; and on
+# 21 Dec 2026 the lookup failed with "Underlying DBMS error ... Connection not open ...
+# sde.sde.GDB_Items", which is the ArcSDE->SQL link, so sde and SQL Server are watched too.
+#
+# A Stopped one is started (saving the recent event logs first, to find out why), unless it is
+# Disabled, or an admin is stopping things on purpose (C:\Scripts\aumentum-maintenance, deleted
+# afterwards). A service that is Running but holding dead connections (e.g. SQL bounced under it) is
+# NOT restarted here: that would drop editors' connections. TCP keepalive and the gsrvr sweep below
+# clear stale connections; a Running service with a dead DBMS link is left for an admin to restart.
+function Ensure-Running([string]$name) {
+  $s = Svc $name
+  if (-not $s) { Log "service '$name' not found; skipped."; return }
+  if ($s.State -eq 'Running') { return }
+  if ($s.StartMode -eq 'Disabled') { Log "'$name' is $($s.State) and Disabled; left alone."; return }
+  if ($s.State -ne 'Stopped') { Log "'$name' is $($s.State); left as is."; return }
+  if (Test-Path 'C:\Scripts\aumentum-maintenance') { Log "'$name' is Stopped; C:\Scripts\aumentum-maintenance exists, so left stopped."; return }
+  Log ("'$name' is Stopped (exit code {0}); starting it." -f $s.ExitCode)
+  $ev = Join-Path $LogDir ("service-stopped-{0}-{1}.txt" -f ($name -replace '[^A-Za-z0-9]+', '-'), (Get-Date -Format 'yyyyMMdd-HHmm'))
+  $boot = [Management.ManagementDateTimeConverter]::ToDateTime((Get-WmiObject Win32_OperatingSystem).LastBootUpTime)
+  "Found '$name' stopped: $(Get-Date)   exit code: $($s.ExitCode)   last boot: $boot" | Out-File $ev -Encoding UTF8
+  "`r`n--- Service Control Manager, last 2 days ---" | Out-File $ev -Append -Encoding UTF8
+  Get-EventLog System -Source 'Service Control Manager' -After (Get-Date).AddDays(-2) -ErrorAction SilentlyContinue |
+    Where-Object { $_.Message -match 'MultiCadastre|AUMENTUM|ArcSde|sde\b|MSSQL|SQL Server' } |
+    Format-List TimeGenerated, EventID, EntryType, Message | Out-File $ev -Append -Encoding UTF8 -Width 300
+  "`r`n--- Application errors and warnings, last 2 days ---" | Out-File $ev -Append -Encoding UTF8
+  Get-EventLog Application -EntryType Error, Warning -After (Get-Date).AddDays(-2) -ErrorAction SilentlyContinue |
+    Select-Object -First 100 |
+    Format-List TimeGenerated, Source, EventID, EntryType, Message | Out-File $ev -Append -Encoding UTF8 -Width 300
+  Log "  event logs saved to $ev"
+  if ($DryRun) { Log "  DRY RUN: would start '$name'"; return }
+  for ($try = 1; $try -le 3; $try++) {
+    & sc.exe start "$name" 2>&1 | Out-Null
+    if (WaitState 'Running' 120 $name) { break }
   }
+  Log ("  '$name' is {0}" -f (Svc $name).State)
 }
+
+Ensure-Running $DbService
+Ensure-Running $SdeService
+Ensure-Running $Service
 
 # --- Who owns each gsrvr.exe -------------------------------------------------------------------
 $procs = @(Get-Process -Name gsrvr -ErrorAction SilentlyContinue)

@@ -89,14 +89,20 @@ really were abandoned, or netstat does not show the client this way. So far, the
 acts as a full reset at 60. Once a day while it cannot see owners it saves the raw netstat lines
 to `C:\Scripts\logs\arcsde-watchdog-netstat-YYYYMMDD.txt`, to improve the detection.
 
-**Service stopped.** Before the connection check, each run looks at `ILS MultiCadastre Server`.
-If it is Stopped (it stopped by itself with exit code 0 on 8 and 10 Dec 2026, and .11 showed
-"Aumentum Cadastre Server is not running" until someone ran `sc start`), the watchdog saves the
-last 2 days of Service Control Manager and Application errors/warnings, plus the boot time, to
-`C:\Scripts\logs\aumentum-stopped-YYYYMMDD-HHMM.txt`, then starts the service. Downtime is at most
-~10 minutes. To stop it on purpose (maintenance), first create `C:\Scripts\aumentum-maintenance`
-(`type nul > C:\Scripts\aumentum-maintenance`) and delete it afterwards; otherwise the
-watchdog starts it again within 10 minutes. A Disabled service is left alone.
+**Services stopped.** Before the connection check, each run makes sure the three services the UPIN
+lookup depends on are Running, in dependency order: SQL Server (`MSSQL$PRODUCTIONMC`), ArcSDE
+(`sde`), then Aumentum (`ILS MultiCadastre Server`). Aumentum stopped by itself with exit code 0 on
+8 and 10 Dec 2026 (.11 showed "Aumentum Cadastre Server is not running" until someone ran
+`sc start`); and on 21 Dec 2026 the lookup failed with "Underlying DBMS error … Connection not open
+… `sde.sde.GDB_Items`", which is the ArcSDE→SQL link, so `sde` and SQL Server are watched too. For
+any one found Stopped, the watchdog saves the last 2 days of Service Control Manager and Application
+errors/warnings, plus the boot time, to `C:\Scripts\logs\service-stopped-<service>-YYYYMMDD-HHMM.txt`,
+then starts it. Downtime is at most ~10 minutes. To stop one on purpose (maintenance), first create
+`C:\Scripts\aumentum-maintenance` (`type nul > C:\Scripts\aumentum-maintenance`) and delete it
+afterwards; otherwise the watchdog starts it again within 10 minutes. A Disabled service is left
+alone. A service that is **Running but holding a dead DBMS link** (e.g. SQL bounced under it) is not
+restarted automatically — that would drop editors' connections; TCP keepalive (§1) and the gsrvr
+sweep clear stale connections, and an admin restarts `sde`/Aumentum if the link itself is dead.
 
 Log: one line per run (`gsrvr 23 (docsvr 19, ArcMap 3, dead 1)`), plus every action, in
 `C:\Scripts\logs\arcsde-watchdog-YYYYMMDD.log`, kept 90 days.
