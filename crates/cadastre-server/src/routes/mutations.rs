@@ -180,8 +180,9 @@ pub async fn create(
 
     // The new shapes.
     let new_shapes: Vec<String> = match code {
-        Some(1) | Some(6) => {
-            let line = req.line.as_ref().ok_or_else(|| AppError::BadRequest(format!("a {} needs a line across the parcel", if code == Some(6) { "separation" } else { "split" })))?;
+        // Split, or a separation with a drawn line: cut the parcel along the line.
+        Some(1) | Some(6) if req.line.is_some() => {
+            let line = req.line.as_ref().unwrap();
             let parts: Vec<String> = sqlx::query_scalar(
                 "SELECT ST_AsGeoJSON((ST_Dump(ST_CollectionExtract(ST_Split(ST_SetSRID(ST_GeomFromGeoJSON($1), 32632), ST_SetSRID(ST_GeomFromGeoJSON($2), 32632)), 3))).geom, 3)",
             )
@@ -195,6 +196,12 @@ pub async fn create(
             }
             parts
         }
+        // Subdivision by reshaping (a separation with no line, e.g. part of the land was sold): two
+        // editable copies of the parcel, each reshaped to the land kept and the land sold. One keeps
+        // the parent's UPIN and Registry link (keep-upin); the other takes a new UPIN at commit.
+        Some(6) => vec![parents[0].3.clone(), parents[0].3.clone()],
+        // A split always needs a line.
+        Some(1) => return Err(AppError::BadRequest("a split needs a line across the parcel".into())),
         Some(2) => {
             let shapes: Vec<String> = parents.iter().map(|p| p.3.clone()).collect();
             let (gtype, g): (String, String) = sqlx::query_as(
