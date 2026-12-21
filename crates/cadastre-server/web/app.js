@@ -1372,6 +1372,7 @@ function parcelMenu(e) {
     beaconLabels.upin === upin ? { label: "Hide Beacons", action: () => hideBeacons() } : { label: "Show Beacons", action: () => showParcelBeacons(upin) },
     { label: "Point List…", action: () => pointListWindow(upin) },
     can("digitise") ? { label: "Correct & Recommit…", icon: "editor", action: () => correctAndRecommit(upin) } : null,
+    can("digitise") ? { label: "Subdivide (sell part)…", icon: "editor", action: () => subdivideParcel(upin) } : null,
     { label: "History…", action: () => historyWindow({ upin, title: upin }) },
     "-",
     { label: "Parcel Lineage…", action: () => lineageOfSelection() },
@@ -4430,7 +4431,7 @@ async function runPrecheck(utm) {
     ? [{ label: "Back to sketch", value: false, cancel: true }, ...fixBtn, ...subBtn, { label: "Continue…", value: true, primary: true }]
     : [{ label: "Back to sketch", value: false, cancel: true, primary: !fixes.length && !subBtn.length }, ...fixBtn.map((b) => ({ ...b, primary: true })), ...subBtn.map((b) => ({ ...b, primary: true }))];
   const go = await uiDialog({ title: "System Check", message: body, kind: report.ok ? "warn" : "error", width: 720, buttons });
-  if (typeof go === "string" && go.startsWith("sub:")) { startSubdivision(go.slice(4)); return false; }
+  if (typeof go === "string" && go.startsWith("sub:")) { subdivideParcel(go.slice(4)); return false; }
   if (go === "fix") {
     let moved = 0;
     for (const f of fixes) {
@@ -4861,17 +4862,26 @@ async function mutationSplit() {
   edit.splitMode = false;
   await recordMutation({ kind, upins: u, line }, (r) => `${MUTATION_LABEL[kind]} of ${u[0]} recorded: ${r.drafts.length} new parcels (drafts). They replace it when the job's parcels are committed.`);
 }
-// From the System Check: this sketch overlaps an existing fabric parcel because part of that
-// parcel was sold off it (a subdivision), not new land. Select the parent and start a Separation,
-// so the parent is subdivided — the sold part becomes a new parcel and the rest can keep the
-// parent's UPIN and Registry link — instead of committing a new parcel over an existing title.
-function startSubdivision(upin) {
-  if (!needWorkflowJob()) return;
-  const f = state.parcels.features.find((x) => x.properties.parcel_number === upin);
-  if (!f) { uiAlert(`Select ${upin} on the map (Select tool), then Editor → Separate Selected Parcel. It is not loaded for one-click subdivision here.`); return; }
-  selectFeatures([f.properties.id], false);
-  startSplitLine("separate");
-  notify(`Subdividing ${upin}: sketch the dividing line across it, then Finish Sketch. One part can keep ${upin} (and its Registry link); the sold-off part gets a new UPIN.`);
+// Subdivide a committed parcel because part of its land was sold (right-click Subdivide, or from
+// the System Check overlap). The parent is fetched as two editable draft copies (a separation with
+// no line); the officer reshapes one to the land kept — it keeps the parent's UPIN and Registry
+// link — and the other to the land sold, which takes a new UPIN. The parent is retired at commit,
+// so the plot is not registered as new land over an existing title.
+async function subdivideParcel(upin) {
+  const id = needWorkflowJob(); if (!id) return;
+  if (!(await uiConfirm(`Subdivide ${upin}? Part of its land was sold.\n\n${upin} is fetched as two draft copies. Reshape one (the Edit tool) to the land kept — it keeps ${upin} and its Registry link — and the other to the land sold, which gets a new UPIN. They must cover ${upin} with no overlap or gap. ${upin} is retired when the job is committed.`))) return;
+  try {
+    const r = await api(`/api/v1/wf/jobs/${id}/mutations`, { method: "POST", body: { kind: "separate", upins: [upin] } });
+    // Keep the parent's UPIN on the first part by default (the seller's remainder); the officer can
+    // change which part keeps it in the Mutations panel after reshaping.
+    if (r.drafts && r.drafts[0]) await api(`/api/v1/wf/jobs/${id}/mutations/${r.group}/keep-upin`, { method: "PUT", body: { draft: r.drafts[0] } }).catch(() => {});
+    clearSelection();
+    await afterMutation(`${upin} fetched as two drafts. Reshape each with the Edit tool (Edit Corners / point list): the part that keeps ${upin} to the land kept, the other to the land sold. Set which part keeps ${upin} in the Mutations panel, then commit.`);
+    zoomToFC(state.drafts, { padding: 80 });
+  } catch (e) {
+    const m = /job area/i.test(e.message) ? `${e.message}\n\nGrow the job area to cover ${upin} first (Create / Edit Job Area), then subdivide again.` : e.message;
+    notify(m, "err");
+  }
 }
 async function mutationMerge() {
   const u = selectedUpins();
