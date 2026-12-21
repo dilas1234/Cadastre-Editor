@@ -123,6 +123,12 @@ fn fault(body: &str) -> Option<String> {
 /// `ILS MultiCadastre Server` (shown as AUMENTUM CADASTRE Server), which may need `sc start` twice.
 const FREE_ARCSDE: &str = "Count the ArcSDE connections in an admin prompt: tasklist /fi \"imagename eq gsrvr.exe\" | find /c \"gsrvr\". Near 64: taskkill /f /im gsrvr.exe (editors save first; ArcSDE itself, service \"sde\", keeps running), then sc stop \"ILS MultiCadastre Server\" and sc start \"ILS MultiCadastre Server\" (shown as AUMENTUM CADASTRE Server) until sc query says RUNNING. This warning clears by itself within a few minutes.";
 
+/// ArcSDE's own link to SQL Server failed on `sde.sde.GDB_Items` ("Connection not open",
+/// "Network I/O error"): Aumentum signed in, but the geodatabase underneath it is unreachable. Two
+/// causes, told apart by the connection count, so the hint covers both: 21 Dec 2026 the count was
+/// 28 of 64 — a dropped link, not exhaustion — and "out of connections" was the wrong guess.
+const ARCSDE_LINK: &str = "Aumentum signed in, but ArcSDE's own connection to SQL Server failed (sde.sde.GDB_Items). Count the ArcSDE connections in an admin prompt on the Aumentum server: tasklist /fi \"imagename eq gsrvr.exe\" | find /c \"gsrvr\". Near 64 it is out of connections: taskkill /f /im gsrvr.exe (editors save first), then sc stop \"ILS MultiCadastre Server\" and sc start \"ILS MultiCadastre Server\" until sc query says RUNNING. Well below 64 the link dropped (SQL restarted under ArcSDE): sc stop sde then sc start sde until RUNNING, then restart \"ILS MultiCadastre Server\". To stop it returning, turn on TCPKEEPALIVE in sde.SDE_server_config so ArcSDE drops dead links (docs/aumentum-arcsde-connections.md). This warning clears by itself within a few minutes.";
+
 /// What to do, for the causes seen on this network.
 fn hint(f: &Failure) -> Option<String> {
     let d = f.detail.as_deref().unwrap_or("").to_lowercase();
@@ -139,8 +145,8 @@ fn hint(f: &Failure) -> Option<String> {
     if f.stage == "lookup" && d.contains("no answer to the upin lookup") {
         return Some(format!("This server reached Aumentum and signed in, but the lookup never answered: Aumentum is waiting on its geodatabase. {FREE_ARCSDE}"));
     }
-    if f.stage == "lookup" && d.contains("connection not open") {
-        return Some(format!("Aumentum signed in but its geodatabase connection is closed (an ArcSDE ODBC connection to sde.sde.GDB_Items), usually because ArcSDE is out of connections. {FREE_ARCSDE}"));
+    if f.stage == "lookup" && (d.contains("connection not open") || d.contains("network i/o error")) {
+        return Some(ARCSDE_LINK.to_string());
     }
     match f.stage {
         "settings" => Some("Set CADASTRE_MC_SERVICE_USER / CADASTRE_MC_SERVICE_PASSWORD in this server's settings and restart it.".into()),
@@ -444,7 +450,12 @@ mod tests {
         let f = Failure::new("sign-in", Some("No such host is known".into()), String::new());
         assert!(hint(&f).is_some_and(|h| h.contains("CADASTRE_OUTBOUND_ADDR")));
         assert!(hint(&Failure::new("lookup", Some("Object reference not set to an instance of an object".into()), String::new())).is_some_and(|h| h.contains("ArcSDE")));
-        assert!(hint(&Failure::new("lookup", Some("Underlying DBMS error [[Microsoft][ODBC Driver Manager] Connection not open] [sde.sde.GDB_Items]".into()), String::new())).is_some_and(|h| h.contains("ArcSDE")));
+        // The ArcSDE->SQL link faults ("Connection not open", "Network I/O error") point at both
+        // the out-of-connections and the dropped-link cases, and at TCP keepalive to stop it.
+        for d in ["Underlying DBMS error [[Microsoft][ODBC Driver Manager] Connection not open] [sde.sde.GDB_Items]", "Network I/O error [sde.sde.GDB_Items]"] {
+            let h = hint(&Failure::new("lookup", Some(d.into()), String::new())).unwrap();
+            assert!(h.contains("sc stop sde") && h.contains("TCPKEEPALIVE") && h.contains("gsrvr"), "{d}: {h}");
+        }
         assert!(hint(&Failure::new("lookup", Some("Timeout expired".into()), String::new())).is_none());
         let full = hint(&Failure::new("lookup", Some("no answer to the UPIN lookup".into()), String::new())).unwrap();
         assert!(full.contains("taskkill /f /im gsrvr.exe") && full.contains("ILS MultiCadastre Server") && !full.contains("esri_sde"));
