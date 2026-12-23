@@ -11,6 +11,7 @@ pub mod editor;
 pub mod login;
 pub mod fci;
 pub mod fabric;
+pub mod file_number;
 pub mod gisviewer;
 pub mod gisviewer_passthrough;
 pub mod health;
@@ -101,6 +102,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/beacons/identify", post(wfbeacons::identify))
         .route("/api/v1/wf/jobs/{id}/editing/beacon-check", post(wfbeacons::check))
         .route("/api/v1/parcels/beacon-number", post(wfbeacons::change_number))
+        .route("/api/v1/file-number/allowed", get(file_number::may_change))
+        .route("/api/v1/file-number/preview", post(file_number::preview))
+        .route("/api/v1/file-number/change", post(file_number::change))
         .route("/api/v1/wf/jobs/{id}/area", put(wf::put_area).delete(wf::delete_area))
         .route("/api/v1/wf/jobs/{id}/area/cover", post(wf::cover_area))
         .route("/api/v1/wf/jobs/{id}/area/{action}", post(wf::area_action))
