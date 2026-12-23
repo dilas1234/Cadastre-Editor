@@ -25,3 +25,6 @@ tools/aumentum-inventory/aumentum-db.md
 /files/
 /tools/aumentum-inventory/lrs-export/
 /tools/titledeed/titledeed-workflow-*/
+
+# Incident-response captures (logons, IPs, event logs): sensitive and large, never commit.
+/tools/aumentum-inventory/evidence/
