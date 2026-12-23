@@ -58,6 +58,10 @@ pub struct MutationRequest {
     /// For a separation by re-surveyed coordinates (sell part of the land): the GeoJSON Polygons
     /// (EPSG:32632) of its parts, in order — the first keeps the parent's UPIN. Instead of a `line`.
     pub shapes: Option<Vec<serde_json::Value>>,
+    /// For a separation where only the land sold was surveyed: its GeoJSON Polygon (EPSG:32632).
+    /// The land kept is worked out as the parent minus it, and keeps the parent's UPIN. Instead of
+    /// `line` and `shapes`.
+    pub sold: Option<serde_json::Value>,
     /// For a retirement: why (Aumentum ArchiveReason).
     pub reason: Option<String>,
 }
@@ -74,6 +78,9 @@ pub struct PendingMutationDto {
     /// A separation's part that keeps the parent's UPIN and attribute record (Aumentum's
     /// Separation Configuration), if one was chosen.
     pub keeps_upin: Option<Uuid>,
+    /// What was worked out, for the officer (e.g. the land kept from the land sold).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 fn kind_code(kind: &str) -> ApiResult<Option<i16>> {
@@ -177,6 +184,75 @@ async fn separation_parts(tx: &mut sqlx::PgConnection, parent: &str, shapes: &[s
     Ok(parts)
 }
 
+/// Slivers narrower than this (metres) left between the land sold and the old edge of the parcel
+/// are drawing noise, not land kept (`editor.subdivide_sliver_m`, default 0.5).
+const SUBDIVIDE_SLIVER_M: f64 = 0.5;
+
+/// A subdivision where only the land sold was surveyed: the land kept is the parent minus it.
+/// The land sold stays exactly as entered; the land kept takes the cut line from it, so the two
+/// meet exactly. Refused when the land sold is not on the parcel, reaches well past it, takes all
+/// of it, or cuts it into separate pieces (then key both parts). Pieces of the parcel narrower
+/// than the sliver width (its old edge against the re-surveyed one) are dropped; the gap guard
+/// then bounds what is dropped. Returns [land kept, land sold] and a note.
+async fn kept_from_sold(tx: &mut sqlx::PgConnection, upin: &str, parent: &str, sold: &serde_json::Value) -> ApiResult<(Vec<serde_json::Value>, String)> {
+    let sold_s = sold.to_string();
+    let ok: Option<(bool, String)> = sqlx::query_as("SELECT ST_IsValid(g), GeometryType(g) FROM (SELECT ST_SetSRID(ST_GeomFromGeoJSON($1), 32632) AS g) s")
+        .bind(&sold_s)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| AppError::BadRequest("the land sold is not valid GeoJSON (expected a polygon in EPSG:32632)".into()))?;
+    if !matches!(ok, Some((true, ref t)) if t == "POLYGON") {
+        return Err(AppError::BadRequest("the land sold is not a valid polygon: check the order of its corners (they must not cross)".into()));
+    }
+    let width: f64 = sqlx::query_scalar::<_, String>("SELECT value FROM cadastre.app_setting WHERE key = 'editor.subdivide_sliver_m'")
+        .fetch_optional(&mut *tx).await?
+        .and_then(|v| v.trim().parse().ok()).filter(|w: &f64| *w > 0.0 && *w < 5.0).unwrap_or(SUBDIVIDE_SLIVER_M);
+    let (parent_area, sold_area, inside): (f64, f64, f64) = sqlx::query_as(
+        "SELECT ST_Area(p), ST_Area(s), ST_Area(ST_Intersection(p, s)) FROM ( \
+            SELECT cadastre.valid_geom(ST_SetSRID(ST_GeomFromGeoJSON($1), 32632)) AS p, ST_SetSRID(ST_GeomFromGeoJSON($2), 32632) AS s) g")
+        .bind(parent).bind(&sold_s).fetch_one(&mut *tx).await?;
+    if inside < 0.5 * sold_area {
+        return Err(AppError::BadRequest(format!(
+            "the land sold lies mostly outside {upin} ({inside:.1} of its {sold_area:.1} m² are on {upin}): check the coordinates, or the parcel")));
+    }
+    let outside = sold_area - inside;
+    if outside > 0.5 && outside > 0.05 * sold_area {
+        return Err(AppError::BadRequest(format!(
+            "the land sold reaches {outside:.1} m² beyond {upin}: check the coordinates where it meets {upin}'s edge")));
+    }
+    // The parent minus the land sold, with its thin parts taken off: shrinking by half the sliver
+    // width and growing back (mitred, so corners stay) drops strips narrower than that, whether
+    // loose or still attached to the land kept. When nothing thin is found the exact difference
+    // is used, so the land kept meets the land sold on its very coordinates.
+    let pieces: Vec<(String, f64)> = sqlx::query_as(
+        "WITH d AS (SELECT ST_CollectionExtract(ST_Difference(cadastre.valid_geom(ST_SetSRID(ST_GeomFromGeoJSON($1), 32632)), \
+                                                          ST_SetSRID(ST_GeomFromGeoJSON($2), 32632)), 3) AS g), \
+              o AS (SELECT g, ST_CollectionExtract(ST_MakeValid(ST_Intersection(g, \
+                         ST_Buffer(ST_Buffer(g, -$3 / 2.0, 'join=mitre mitre_limit=10'), $3 / 2.0, 'join=mitre mitre_limit=10'))), 3) AS opened FROM d), \
+              k AS (SELECT CASE WHEN ST_Area(g) - ST_Area(opened) < 0.0001 THEN g \
+                                ELSE ST_Snap(ST_Snap(opened, ST_SetSRID(ST_GeomFromGeoJSON($2), 32632), 0.001), g, 0.001) END AS g FROM o) \
+         SELECT ST_AsGeoJSON(p.geom, 3), ST_Area(p.geom) FROM (SELECT (ST_Dump(g)).geom FROM k) p \
+         WHERE ST_Area(p.geom) > 0.01 ORDER BY 2 DESC")
+        .bind(parent).bind(&sold_s).bind(width).fetch_all(&mut *tx).await?;
+    let land: Vec<&(String, f64)> = pieces.iter().collect();
+    let dropped: f64 = (parent_area - inside - pieces.iter().map(|p| p.1).sum::<f64>()).max(0.0);
+    match land.len() {
+        0 => return Err(AppError::BadRequest(format!(
+            "the land sold covers all of {upin}: nothing is kept, so this is a transfer of the whole parcel, not a subdivision"))),
+        1 => {}
+        n => return Err(AppError::BadRequest(format!(
+            "the land sold cuts {upin} into {n} separate pieces ({}): enter the land kept as well (each piece is a parcel)",
+            land.iter().map(|p| format!("{:.1} m²", p.1)).collect::<Vec<_>>().join(", ")))),
+    }
+    let kept = land[0];
+    let kept_v: serde_json::Value = serde_json::from_str(&kept.0).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let mut note = format!("Land kept worked out as {upin} minus the land sold: {:.2} m² kept, {:.2} m² sold (of {parent_area:.2} m²).", kept.1, sold_area);
+    if dropped > 0.005 {
+        note.push_str(&format!(" {dropped:.2} m² of slivers narrower than {width} m along {upin}'s old edge were left out."));
+    }
+    Ok((vec![kept_v, sold.clone()], note))
+}
+
 /// Grow the job area to cover the given shapes (and keep what it had), creating it if there is none,
 /// so a subdivision of a parcel that reaches past the job area is not blocked. Mirrors the sketch's
 /// own auto-grow (`wf::area_cover`): the envelope of the old area and the shapes, plus a margin.
@@ -259,6 +335,7 @@ pub async fn create(
     }
 
     // The new shapes.
+    let mut note: Option<String> = None;
     let new_shapes: Vec<String> = match code {
         // Split, or a separation with a drawn line: cut the parcel along the line.
         Some(1) | Some(6) if req.line.is_some() => {
@@ -279,9 +356,15 @@ pub async fn create(
         // Subdivision by re-surveyed coordinates (a separation with no line, e.g. part of the land
         // was sold): the parts are given as polygons — the land kept and the land sold. One keeps
         // the parent's UPIN and Registry link (keep-upin); the other takes a new UPIN at commit.
+        // Only the land sold surveyed: the land kept is the parent minus it.
+        Some(6) if req.sold.is_some() && req.shapes.is_none() => {
+            let (shapes, n) = kept_from_sold(&mut tx, &parents[0].0, &parents[0].3, req.sold.as_ref().unwrap()).await?;
+            note = Some(n);
+            separation_parts(&mut tx, &parents[0].3, &shapes).await?
+        }
         Some(6) => {
             let shapes = req.shapes.as_ref().filter(|s| s.len() >= 2)
-                .ok_or_else(|| AppError::BadRequest("a separation needs a line across the parcel, or the coordinates of its parts".into()))?;
+                .ok_or_else(|| AppError::BadRequest("a separation needs a line across the parcel, the coordinates of its parts, or the land sold".into()))?;
             separation_parts(&mut tx, &parents[0].3, shapes).await?
         }
         // A split always needs a line.
@@ -328,9 +411,13 @@ pub async fn create(
         cover.push(parents[0].3.clone());
         cover_job_area(&mut tx, id, &cover, &actor.label).await?;
     }
-    for g in &check {
-        let v: serde_json::Value = serde_json::from_str(g).unwrap_or_default();
-        crate::routes::parcels::job_area_guard(&state, job_id, Some(&v)).await?;
+    // A subdivision's area was just grown to cover everything, inside this transaction: the guard
+    // reads outside it and would not see that (it refused subdivisions of jobs with no area yet).
+    if code != Some(6) {
+        for g in &check {
+            let v: serde_json::Value = serde_json::from_str(g).unwrap_or_default();
+            crate::routes::parcels::job_area_guard(&state, job_id, Some(&v)).await?;
+        }
     }
 
     let group = format!("P-{}", Uuid::new_v4().simple());
@@ -366,9 +453,9 @@ pub async fn create(
         }
     }
     audit::append(&mut tx, &actor.label, "wf_mutation_recorded", "wf_job_instance", Some(&id.to_string()),
-        json!({ "kind": req.kind, "parents": upins, "drafts": drafts.len(), "reason": reason })).await?;
+        json!({ "kind": req.kind, "parents": upins, "drafts": drafts.len(), "reason": reason, "note": note })).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(PendingMutationDto { group, kind: kind_name(code).into(), parents: upins, drafts, reason, keeps_upin: None })))
+    Ok((StatusCode::CREATED, Json(PendingMutationDto { group, kind: kind_name(code).into(), parents: upins, drafts, reason, keeps_upin: None, note })))
 }
 
 async fn pending_list(conn: &mut sqlx::PgConnection, id: i32) -> ApiResult<Vec<PendingMutationDto>> {
@@ -385,7 +472,7 @@ async fn pending_list(conn: &mut sqlx::PgConnection, id: i32) -> ApiResult<Vec<P
     for r in &rows {
         let g: String = r.get("mutation_id");
         let code: Option<i16> = r.get("mutation_type");
-        let e = by.entry(g.clone()).or_insert_with(|| PendingMutationDto { group: g, kind: kind_name(code).into(), parents: vec![], drafts: vec![], reason: r.get("reason"), keeps_upin: None });
+        let e = by.entry(g.clone()).or_insert_with(|| PendingMutationDto { group: g, kind: kind_name(code).into(), parents: vec![], drafts: vec![], reason: r.get("reason"), keeps_upin: None, note: None });
         let st: i16 = r.get("status");
         let parent: Option<String> = if st == 0 { r.get("upin") } else { r.get("parent_upin") };
         if let Some(p) = parent {
