@@ -4432,7 +4432,7 @@ async function runPrecheck(utm) {
     ? [{ label: "Back to sketch", value: false, cancel: true }, ...fixBtn, ...subBtn, { label: "Continue…", value: true, primary: true }]
     : [{ label: "Back to sketch", value: false, cancel: true, primary: !fixes.length && !subBtn.length }, ...fixBtn.map((b) => ({ ...b, primary: true })), ...subBtn.map((b) => ({ ...b, primary: true }))];
   const go = await uiDialog({ title: "System Check", message: body, kind: report.ok ? "warn" : "error", width: 720, buttons });
-  if (typeof go === "string" && go.startsWith("sub:")) { subdivideParcel(go.slice(4)); return false; }
+  if (typeof go === "string" && go.startsWith("sub:")) { subdivideParcel(go.slice(4), { sold: utm, editingDraft: !!edit.editingId }); return false; }
   if (go === "fix") {
     let moved = 0;
     for (const f of fixes) {
@@ -4876,31 +4876,45 @@ function ringPolygon(points) {
   if (fx !== lx || fy !== ly) ring.push([fx, fy]);
   return { type: "Polygon", coordinates: [ring] };
 }
-async function subdivideParcel(upin) {
+// Subdivide a parcel because part of it was sold. Usually only the land sold is surveyed: enter it
+// and leave the land kept empty, and the server works the land kept out as the parcel minus it
+// (it keeps the parcel's UPIN and Registry link). Key the land kept too only when it was
+// re-surveyed. From the system check, the land sold comes filled in from the sketch.
+async function subdivideParcel(upin, opts = {}) {
   const id = needWorkflowJob(); if (!id) return;
-  // Prefill the land-kept box with the parcel's current corners, to edit the ones that moved.
-  let kept0 = "";
-  try { const d = await api("/api/v1/parcels/points?upin=" + encodeURIComponent(upin)); kept0 = (d.points || []).map((p) => `${fmt3(p.easting)} ${fmt3(p.northing)}`).join("\n"); } catch { /* start empty */ }
-  const keptTa = h("textarea", { rows: 7, style: "width:100%;font-family:monospace", spellcheck: "false" }); keptTa.value = kept0;
+  const fromSketch = Array.isArray(opts.sold) && opts.sold.length >= 3;
+  const keptTa = h("textarea", { rows: 6, style: "width:100%;font-family:monospace", spellcheck: "false", placeholder: `Leave empty: worked out as ${upin} minus the land sold` });
   const soldTa = h("textarea", { rows: 7, style: "width:100%;font-family:monospace", spellcheck: "false", placeholder: "492960.0 1088830.0\n492975.0 1088828.0\n…" });
+  if (fromSketch) soldTa.value = opts.sold.map(([e, n]) => `${fmt3(e)} ${fmt3(n)}`).join("\n");
+  const fillKept = h("button", { class: "btn", title: `Fill in ${upin}'s current corners, to edit the ones that were re-surveyed`, onclick: async () => {
+    try { const d = await api("/api/v1/parcels/points?upin=" + encodeURIComponent(upin)); keptTa.value = (d.points || []).map((p) => `${fmt3(p.easting)} ${fmt3(p.northing)}`).join("\n"); }
+    catch (e) { notify("Could not read the corners: " + e.message, "err"); }
+  } }, `Fill in ${upin}'s corners`);
   const body = h("div", {},
-    h("p", {}, `Subdivide ${upin}: part of its land was sold. Enter each part's re-surveyed coordinates — easting and northing in metres (UTM 32N), one "E N" per line. The two parts may not overlap.`),
-    h("p", { style: "margin-bottom:2px" }, h("b", {}, `${upin} — land kept`), ` (keeps ${upin} and its Registry link):`), keptTa,
-    h("p", { style: "margin-bottom:2px" }, h("b", {}, "Land sold"), " (becomes a new parcel, new UPIN at commit):"), soldTa);
+    h("p", {}, `Subdivide ${upin}: part of its land was sold. Coordinates are easting and northing in metres (UTM 32N), one "E N" per line.`),
+    h("p", { style: "margin-bottom:2px" }, h("b", {}, "Land sold"), ` (becomes a new parcel, new UPIN at commit)${fromSketch ? " — from your sketch" : ""}:`), soldTa,
+    h("p", { style: "margin-bottom:2px" }, h("b", {}, `${upin} — land kept`), ` (keeps ${upin} and its Registry link). `,
+      h("span", { class: "muted" }, `Leave empty to work it out as ${upin} minus the land sold; key it only if it was re-surveyed.`)), keptTa,
+    h("div", { class: "frow" }, fillKept));
   const go = await uiDialog({ title: "Subdivide Parcel", message: body, kind: "info", width: 640,
     buttons: [{ label: "Cancel", value: false, cancel: true }, { label: "Subdivide", value: true, primary: true }] });
   if (!go) return;
-  let kept, sold;
-  try { kept = ringPolygon(parsePointsValue(keptTa.value)); sold = ringPolygon(parsePointsValue(soldTa.value)); }
+  let kept = null, sold;
+  try { sold = ringPolygon(parsePointsValue(soldTa.value)); if (keptTa.value.trim()) kept = ringPolygon(parsePointsValue(keptTa.value)); }
   catch (e) { await uiAlert("The coordinates could not be read: " + e.message); return; }
-  if (!kept || !sold) { await uiAlert("Enter at least three corners (E N per line) for each part."); return; }
+  if (!sold) { await uiAlert("Enter at least three corners (E N per line) for the land sold."); return; }
+  if (keptTa.value.trim() && !kept) { await uiAlert("Enter at least three corners for the land kept, or leave it empty to work it out."); return; }
   try {
-    // shapes[0] is the land kept; it is created first, so drafts[0] keeps the parent's UPIN.
-    const r = await api(`/api/v1/wf/jobs/${id}/mutations`, { method: "POST", body: { kind: "separate", upins: [upin], shapes: [kept, sold] } });
+    // The land kept is created first, so drafts[0] keeps the parent's UPIN.
+    const body = kept ? { kind: "separate", upins: [upin], shapes: [kept, sold] } : { kind: "separate", upins: [upin], sold };
+    const r = await api(`/api/v1/wf/jobs/${id}/mutations`, { method: "POST", body });
     if (r.drafts && r.drafts[0]) await api(`/api/v1/wf/jobs/${id}/mutations/${r.group}/keep-upin`, { method: "PUT", body: { draft: r.drafts[0] } }).catch(() => {});
     clearSelection();
-    await afterMutation(`${upin} subdivided: the land kept stays ${upin} (its re-surveyed coordinates), the land sold is a new draft (new UPIN at commit). Review in the Mutations panel, then commit.`);
+    if (fromSketch && edit.active) { clearSketch(); refreshSketchProps(); updateEditorButtons(); }
+    const how = kept ? "its re-surveyed coordinates" : "worked out as the parcel minus the land sold";
+    await afterMutation(`${upin} subdivided: the land kept stays ${upin} (${how}), the land sold is a new draft (new UPIN at commit).${r.note ? " " + r.note : ""} Review in the Mutations panel, then commit.`);
     zoomToFC(state.drafts, { padding: 80 });
+    if (fromSketch && opts.editingDraft) uiAlert(`The land sold is now its own draft. Delete the draft you were editing, so the plot is not committed twice.`);
   } catch (e) { notify(e.message, "err"); }
 }
 async function mutationMerge() {
