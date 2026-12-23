@@ -163,6 +163,11 @@ the 2026-10-30 inspection [V-SQL note].
 - `DisconnectedSync\OffLineSync.mdf` — an offline/disconnected editing sync DB. [V-PROD]
 - `Email\EmailTemplate.xml` — e-mail notifications. [V-PROD] (content [GAP])
 - Batch: `SDE_Postinstallation.bat`, `GRMCadastreEnv.ps1`, `ntrights.exe`. [V-PROD]
+- **Defect: ArcSDE connection leak** [V-PROD, Nov–Dec 2026]. The job web service
+  (`LRSWebServices.asmx`) opens an ArcSDE connection (`gsrvr.exe`) for each session and never
+  releases it, not on `LogOut`, idle expiry or a restart of this service. At ArcSDE's 64 every
+  lookup fails with "Object reference not set to an instance of an object". Hit 10 Nov, 18 Nov
+  and 8 Dec 2026. Details, evidence and workarounds: `docs/aumentum-arcsde-connections.md`.
 
 ### 4.3 Web Administrator — `/ApplicationServerAdmin` [V-PROD]
 - `MCAdminWebSite.dll` 4.0.97, ASP.NET WebForms + DevExpress, app pool
@@ -462,6 +467,7 @@ from 18,899 should be explained in the import exceptions report before cut-over.
 | Hidden business rules in Aumentum configs/MCServer | Parity gaps | Pass 3 capture; user-guide review; workshop with PLAGIS editors |
 | Co-hosting on an overloaded, multi-role server | Instability/security | Dedicated service accounts, D: install, firewall rules; recommend moving CA/remote tools off |
 | CRS ambiguity (Minna vs UTM 32N) | Wrong coordinates on plans | Decide storage CRS (§11); golden-file tests on known plans |
+| Aumentum leaks ArcSDE connections until all 64 are used (§4.2) | Every Aumentum lookup fails: Registry job creation and the Cadastre's UPIN check (commits pause) | Cadastre keeps one session alive; ArcSDE watchdog on .6 frees leaked connections (`aumentum-arcsde-connections.md`); report to the vendor |
 
 ---
 

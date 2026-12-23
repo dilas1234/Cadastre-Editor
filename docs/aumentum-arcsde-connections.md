@@ -27,6 +27,47 @@ and cannot be fixed inside it. The permanent fix is in three parts:
 3. **TCP keepalive** (section 1), optional: the watchdog already frees connections whose program
    died. Keepalive alone would not stop the leak, since Aumentum's service is alive.
 
+## The Aumentum defect
+
+**Aumentum's job web service leaks one ArcSDE connection per session, and fails with a misleading
+error when ArcSDE runs out.** Aumentum Cadastre 4.0.97.1 on PRODUCTIONMC: the web service
+`/ApplicationServerAdmin/WebServices/LRSWebServices.asmx`, run by `ILS MultiCadastre Server`
+(`DocSvr.exe`). The Registry (.5, job creation) and the Cadastre Editor (.11, UPIN checks) both call it.
+
+What happens:
+
+1. A client signs in (`Authenticate`) and makes a call that reads the geodatabase, e.g.
+   `GetParcelAttributesByUPIN`. For that session Aumentum opens an ArcSDE workspace: one
+   application-server connection, one `gsrvr.exe` on .6.
+2. The connection is **never released**: not on `LogOut`, not when Aumentum drops the session
+   after it was idle (under 15 minutes), and not when `ILS MultiCadastre Server` is restarted (the
+   `gsrvr.exe` processes outlive it).
+3. ArcSDE allows 64 connections (`CONNECTIONS` 64). After 64 sessions Aumentum cannot open a
+   workspace. It does not report that: `DataModelHelper.Connect` → `SdeWorkspaceFactoryClass.Open`
+   fails inside Aumentum and the SOAP call answers **"Object reference not set to an instance of an
+   object"** (a .NET NullReferenceException). ArcSDE's own log, `sde_sde.log`, says *"Maximum
+   number of connections to instance exceeded"*.
+4. From then on every lookup fails, for every client, until the `gsrvr.exe` are killed.
+
+Evidence:
+
+| Date | What | Seen |
+|---|---|---|
+| 10 Nov 2026 | Cadastre health check: a new session and one lookup every minute | 64 connections in under 2 h; `SDE_process_information` 64 rows, all user `SDE` from `PRODUCTIONMC`, application-server; the stack trace above in `Server\Logs\Server.txt` (`tools/aumentum-inventory/aumentum-sdecheck.ps1`) |
+| 18 Nov 2026 | Both services restarted | all 64 `gsrvr.exe` still running; only `taskkill /f /im gsrvr.exe` freed them, after which ArcSDE (`sde`) kept running and handed out new ones |
+| 8–9 Dec 2026 | Cadastre UPIN watch every 15 min on one kept session | `gsrvr.exe` started 11:02, 11:17, 11:32 … 16:47 (in step with the watch, server started 10:17:57), others at irregular times; full by ~17:30 on 8 Dec; banner seen 9 Dec 15:31 |
+
+Proven: one connection per new session; not released by sign-out or by restarting the service;
+failure at 64 with "Object reference not set". Inferred from the 15-minute rhythm, not yet
+confirmed: Aumentum drops a session idle for under 15 minutes. After PR #63 the Cadastre server
+logs every new session (`Aumentum: signed in a new shared session (#n …)`); staying at `#1`
+confirms it. Unknown: how much the Registry adds; the watchdog's logs will show it.
+
+It cannot be fixed from outside Aumentum. The workarounds are below (the watchdog, one kept
+session on .11) and in the banner text on .11 (`crates/cadastre-server/src/aumentum.rs`, `hint`).
+For a vendor report: the steps above reproduce it with any SOAP client, about 64 sign-ins
+with one lookup each.
+
 ## 1. Turn on TCP keepalive (once)
 
 On 10 Nov `TCPKEEPALIVE` was `0` (off). Do this at a quiet time: step 4 restarts ArcSDE and
