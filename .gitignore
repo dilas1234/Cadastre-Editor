@@ -28,3 +28,5 @@ tools/aumentum-inventory/aumentum-db.md
 
 # Incident-response captures (logons, IPs, event logs): sensitive and large, never commit.
 /tools/aumentum-inventory/evidence/
+/tools/aumentum-inventory/Plagis-IR.ps1
+/tools/aumentum-inventory/RUN-PLAGIS-IR.cmd
