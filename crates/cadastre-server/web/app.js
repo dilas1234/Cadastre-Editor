@@ -498,7 +498,7 @@ function setTitle() {
   const who = state.me ? ` - Connected as ${state.me.username}` : "";
   document.title = `${viewDef.label} - ${APP}${who}`;
 }
-api("/api/v1/me").then((me) => { state.me = me; setTitle(); }).catch(() => setTitle());
+api("/api/v1/me").then((me) => { state.me = me; setTitle(); mayChangeFileNumber(); }).catch(() => setTitle());
 setTitle();
 
 // --- status bar coordinates (UTM 32N metres, like the desktop editor) ---
@@ -1373,6 +1373,7 @@ function parcelMenu(e) {
     { label: "Point List…", action: () => pointListWindow(upin) },
     can("digitise") ? { label: "Correct & Recommit…", icon: "editor", action: () => correctAndRecommit(upin) } : null,
     can("digitise") ? { label: "Subdivide (sell part)…", icon: "editor", action: () => subdivideParcel(upin) } : null,
+    fileNumberAllowed ? { label: "Change File Number…", icon: "editor", action: () => changeFileNumberDialog({ from: f.properties.property_number || "" }) } : null,
     { label: "History…", action: () => historyWindow({ upin, title: upin }) },
     "-",
     { label: "Parcel Lineage…", action: () => lineageOfSelection() },
@@ -5284,6 +5285,7 @@ function historyText(e) {
     case "charting_report_signed": return d.part === "final" ? "Final Survey Report signed" : "Survey report: charting part signed";
     case "precheck_acknowledged": return `System check warnings accepted: ${d.reason || ""}`;
     case "duplicate_upin_found": return `Duplicate UPIN reported: ${d.upin || ""}`;
+    case "file_number_changed": return `File number changed: ${d.from || ""} → ${d.to || ""} (${d.reason || "no reason given"})`;
     default: return e.text || e.kind.replace(/_/g, " ");
   }
 }
@@ -5899,6 +5901,68 @@ function regInboxList(list) {
   }
 }
 
+// --- Change File Number: a file number typed wrong at digitising (PL684229 for PL68492) ---
+// Supervisors only. Renames the number on the job (name and linkage) and on its committed and
+// draft parcels' attributes, in one go; shapes, UPINs and Registry links stay as they are.
+let fileNumberAllowed = null;
+async function mayChangeFileNumber() {
+  if (fileNumberAllowed === null) {
+    try { fileNumberAllowed = !!(await api("/api/v1/file-number/allowed")).allowed; } catch { return false; }  // asked again next time
+  }
+  return fileNumberAllowed;
+}
+const jobFileNumber = (j) => ((j && j.name) || "").replace(/^Job-/i, "").trim();
+function changeFileNumberDialog({ from = "", to = "" } = {}) {
+  const fromIn = h("input", { type: "text", value: from, placeholder: "e.g. PL684229", style: "flex:1" });
+  const toIn = h("input", { type: "text", value: to, placeholder: "e.g. PL68492", style: "flex:1" });
+  const reason = h("textarea", { rows: 2, placeholder: "Why (required), e.g. PL68492 typed as PL684229 at digitising", style: "width:100%;box-sizing:border-box" });
+  const out = h("div", { class: "muted", style: "margin:6px 0;white-space:normal" }, "Check shows what will change. Nothing changes until you press Change.");
+  let checked = null;
+  const key = () => `${fromIn.value.trim().toUpperCase()}>${toIn.value.trim().toUpperCase()}`;
+  const changeBtn = h("button", { class: "btn btnPrimary", disabled: true, title: "Check first", onclick: () => doChange() }, "Change");
+  const stale = () => { if (checked && checked !== key()) { checked = null; changeBtn.disabled = true; } };
+  fromIn.addEventListener("input", stale); toIn.addEventListener("input", stale);
+  const list = (title, items) => items.length ? h("div", {}, h("b", {}, title), h("ul", { style: "margin:2px 0 6px 18px;padding:0" }, ...items.map((t) => h("li", {}, t)))) : null;
+  async function check() {
+    out.className = "muted"; out.textContent = "Checking…"; changeBtn.disabled = true; checked = null;
+    let p;
+    try { p = await api("/api/v1/file-number/preview", { method: "POST", body: { from: fromIn.value, to: toIn.value } }); }
+    catch (e) { out.className = ""; out.style.color = "#b00"; out.textContent = e.message; return; }
+    out.innerHTML = ""; out.className = ""; out.style.color = "";
+    const jobs = p.jobs.map((j) => `Job #${j.id} (${j.status}): ${j.new_name ? `${j.name} → ${j.new_name}` : `${j.name || "no name"}, file number on its linkage`}`);
+    const parcels = p.parcels.map((x) => `${x.upin || "no UPIN"} (${x.state}${x.linked ? `, linked in the Registry${x.registry_file ? " to " + x.registry_file : ""}` : ""}): ${p.from} → ${p.to}`);
+    if (p.drafts) parcels.push(`${p.drafts} draft parcel${p.drafts > 1 ? "s" : ""} not committed yet: ${p.from} → ${p.to}`);
+    out.append(
+      list("Jobs", jobs) || "", list("Parcels", parcels) || "",
+      list("Notes", p.notes) || "",
+      p.refusals.length ? h("div", { style: "color:#b00" }, list("Cannot change", p.refusals)) : h("div", { style: "color:#060" }, "Ready. The shapes, UPINs and Registry links are not touched; nothing is written to the Registry."));
+    if (!p.refusals.length) { checked = key(); changeBtn.disabled = false; changeBtn.title = `Change ${p.from} to ${p.to}`; }
+  }
+  async function doChange() {
+    if (!reason.value.trim()) { reason.focus(); status("Give the reason for the change."); return; }
+    const [f, t] = [fromIn.value.trim().toUpperCase(), toIn.value.trim().toUpperCase()];
+    if (!(await uiConfirm(`Change file number ${f} to ${t}?\n\nThe job and its parcels will carry ${t}. The change is recorded with your name and reason.`, { ok: "Change" }))) return;
+    changeBtn.disabled = true;
+    try {
+      await api("/api/v1/file-number/change", { method: "POST", body: { from: f, to: t, reason: reason.value.trim() } });
+    } catch (e) { uiAlert("Change File Number refused: " + e.message); changeBtn.disabled = false; return; }
+    w.remove();
+    notify(`File number changed: ${f} → ${t}.`);
+    loadParcels(false);
+    if (wf.selected) { try { await wfLoadJobs(); await wfSelect(wf.selected); } catch { /* the panel refreshes on its next load */ } }
+    if (regOpen() && reg.view === "find") regFind(t);
+  }
+  const w = floatWindow("Change File Number", h("div", {},
+    h("p", { class: "muted", style: "margin-top:0;white-space:normal" }, "For a file number typed wrong at digitising. Supervisors only."),
+    h("div", { class: "frow" }, h("label", { style: "width:90px" }, "Typed (wrong):"), fromIn),
+    h("div", { class: "frow" }, h("label", { style: "width:90px" }, "Right number:"), toIn),
+    reason, out,
+    h("div", { class: "taskNav" }, h("button", { class: "btn", onclick: () => check() }, "Check"), changeBtn, h("button", { class: "btn", onclick: () => w.remove() }, "Cancel"))),
+    { id: "fileNumberWin", width: 420 });
+  setTimeout(() => (from ? toIn : fromIn).focus(), 0);
+  if (from && to) check();
+}
+
 // --- Find file: the digitising unit's search (PL file number or PLS transaction number) ---
 async function regFind(q) {
   reg.view = "find"; reg.findQ = (q || "").trim().toUpperCase(); reg.found = null; reg.findErr = "";
@@ -5925,7 +5989,11 @@ function regFindView(box) {
   if (reg.finding) { box.append(h("p", { class: "regEmpty" }, "Reading the Registry…")); return; }
   if (reg.findErr) { box.append(h("div", { class: "regEmpty" }, h("b", {}, "Could not search"), h("div", { class: "muted" }, reg.findErr))); return; }
   if (!reg.found) { box.append(h("div", { class: "regEmpty" }, h("b", {}, "Find a file to digitise"), h("div", { class: "muted" }, "Search by the file number (PL…) or the Registry transaction number (PLS…). Start digitising creates the file's job; open it to add the coordinates and commit."))); return; }
-  if (!reg.found.length) { box.append(h("div", { class: "regEmpty" }, h("b", {}, "Not found in the Registry"), h("div", { class: "muted" }, `No transaction or file ${reg.findQ}.`))); return; }
+  if (!reg.found.length) {
+    box.append(h("div", { class: "regEmpty" }, h("b", {}, "Not found in the Registry"), h("div", { class: "muted" }, `No transaction or file ${reg.findQ}.`),
+      fileNumberAllowed && /^PL\d+$/.test(reg.findQ) ? h("div", { style: "margin-top:6px" }, regIconBtn("Change file number…", `If ${reg.findQ} was typed wrong at digitising, rename it to the right file number (supervisors)`, () => changeFileNumberDialog({ from: reg.findQ }))) : null));
+    return;
+  }
   for (const f of reg.found) {
     const active = f.status_code === "transaction_lodged";
     const linked = !!f.upin;
@@ -5951,7 +6019,8 @@ function regFindView(box) {
       h("div", { class: "regCardFoot" }, h("span", { class: "regLinks" },
         regLink("Zoom", "Zoom to the parcel", () => registryZoom(upin), !upin),
         done && upin && can("digitise") ? regLink("Correct", "Reopen the file's job with the parcel to fix: same UPIN, the Registry link stays", () => correctAndRecommit(upin)) : null,
-        linked && active && here.length && can("titledeed") ? regLink("Correct plan", "The plan came back: give the reason, change it and resend it (the parcel stays)", () => correctPlan(f.upin, f.transaction_number)) : null), main)));
+        linked && active && here.length && can("titledeed") ? regLink("Correct plan", "The plan came back: give the reason, change it and resend it (the parcel stays)", () => correctPlan(f.upin, f.transaction_number)) : null,
+        fileNumberAllowed && f.property_number ? regLink("Change file no.", `This file was digitised under a mistyped number: rename that number to ${f.property_number} (supervisors)`, () => changeFileNumberDialog({ to: f.property_number })) : null), main)));
   }
 }
 
@@ -6180,6 +6249,8 @@ function wfDetailView(d) {
       h("button", { class: "btn", onclick: () => wfReassignDialog(j) }, "Reassign…"),
       h("button", { class: "btn", title: "End the job from its current task (administrators, or the Delete Job Instance role)", onclick: () => wfEndDialog(j) }, "End Job…")));
   }
+  if (fileNumberAllowed) box.append(h("div", { class: "frow" }, h("button", { class: "btn", title: "The file number was typed wrong at digitising: rename it on the job and its parcels (supervisors)",
+    onclick: () => changeFileNumberDialog({ from: jobFileNumber(j) }) }, "Change File Number…")));
   box.append(wfFilesView(j));
   box.append(h("div", { class: "wfSub" }, "History"));
   const t = h("table", { class: "wfHist" }, h("tr", {}, h("th", {}, "Task"), h("th", {}, "By"), h("th", {}, "Ended"), h("th", {}, "Comment")));
