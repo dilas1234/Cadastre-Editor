@@ -22,8 +22,8 @@ Allow Overlap: that would double-register the land.
 ## Before you start
 
 - You are **working on the job** for the sale (Workflow panel → Work On This Job).
-- The **job area covers the existing parcel** (BP224). If it does not, grow it first: Create / Edit
-  Job Area. (If it is too small, Subdivide will say so — grow it and try again.)
+- Have the **re-surveyed coordinates** of both parts (the remainder kept and the plot sold). The job
+  area no longer needs to cover BP224 beforehand — Subdivide grows it to fit.
 
 ## Two ways in
 
@@ -32,21 +32,24 @@ Cadastre: BP224*, the dialog shows a **`Subdivide BP224…`** button. Click it.
 
 **B. Right-click the parcel.** Right-click BP224 on the map → **Subdivide (sell part)…**.
 
-Either way you get the same confirmation; read it and click **OK**.
+Either way the **Subdivide Parcel** form opens.
 
 ## What happens, and what you do
 
-1. **BP224 is fetched as two draft copies.** Both start as a copy of BP224, stacked on the map.
-   They will *replace* BP224 when the job is committed.
-2. **Reshape each copy to its real boundary** with the Edit tool (Edit Corners / point list — type
-   or paste the surveyed coordinates, as for any draft):
-   - one copy → the **land kept** by the seller (the remainder);
-   - the other copy → the **land sold** (PL69097's surveyed boundary).
-   - The two parts must **cover BP224 with no overlap and no gap** between them.
-3. **Choose which part keeps BP224's UPIN.** In the **Mutations** panel the subdivision lists its
-   parts (with their areas, so you can tell them apart after reshaping). Set the part that keeps
-   **BP224** to the **land kept** by the seller. That part keeps BP224's number *and its Registry
-   link*. By default the first part is set to keep it — change it if the other part is the remainder.
+1. **Enter each part's coordinates** in the form — easting and northing in metres (UTM 32N), one
+   `E N` per line:
+   - **Land kept** — prefilled with BP224's *current* corners. Edit the corners that moved so it
+     becomes the seller's remainder (its re-surveyed boundary). This part keeps BP224.
+   - **Land sold** — key PL69097's surveyed corners (the plot sold).
+   - The two parts **may not overlap**, and together they must **cover the parcel** — Subdivide
+     refuses an overlap, and refuses a gap that leaves a whole patch of the land out (a small margin
+     is allowed for re-surveyed corners). Make the land kept and the land sold meet along the sale
+     boundary.
+2. Click **Subdivide.** Both parts are created as drafts of the job, the land kept is set to keep
+   **BP224** (its UPIN and Registry link) by default, and the job area grows to cover BP224
+   automatically — you do **not** need to resize it.
+3. **Check the two drafts on the map** (they are zoomed to). To change which part keeps BP224, or to
+   adjust a corner, use the **Mutations** panel (which part keeps the UPIN) and the Edit tool.
 4. **Commit** the job (Commit Parcels…). On commit:
    - the old full **BP224 is retired** to history (it is kept, never reused);
    - the **remainder stays BP224** (same UPIN, same Registry link);
@@ -64,13 +67,14 @@ Either way you get the same confirmation; read it and click **OK**.
 
 | Message | What to do |
 |---|---|
-| *outside the job area* / *create the job area* | Grow the job area to cover BP224 (Create / Edit Job Area), then Subdivide again. |
+| *the parts overlap each other …* | The land kept and the land sold overlap. Fix the coordinates so they meet along the sale boundary without overlapping, then Subdivide again. |
+| *the parts leave … m² of the parcel uncovered* | A patch of the land is in neither part. Extend the land kept and/or the land sold so together they cover the whole parcel, then Subdivide again. |
+| *the coordinates could not be read* | Each line must be `E N` — two numbers (easting then northing, metres). Remove beacon names and headers. |
 | *BP224 is already being mutated in …* | Another job already has a pending split/merge on BP224. Finish or cancel that first. |
-| Parts still overlap at commit | Reshape the two drafts so they meet along the sale boundary with no overlap and no gap. |
 | It was not really a subdivision (wrong spot) | Cancel the subdivision in the Mutations panel and re-digitise in the correct place. |
 
 ## In one line
 
-Right-click the existing parcel → **Subdivide (sell part)** → reshape the two copies (kept vs sold) →
-keep the UPIN on the part kept → **Commit**. The old parcel is retired, the remainder keeps its
-number and title, and the sold plot becomes its own parcel — with no double registration.
+Right-click the existing parcel → **Subdivide (sell part)** → key the land-kept and land-sold
+coordinates → **Subdivide** → **Commit**. The old parcel is retired, the remainder keeps its number
+and title, and the sold plot becomes its own parcel — with no double registration and no overlap.

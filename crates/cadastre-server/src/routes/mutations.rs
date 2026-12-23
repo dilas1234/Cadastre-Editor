@@ -55,6 +55,9 @@ pub struct MutationRequest {
     pub upins: Vec<String>,
     /// For a split or a separation: a GeoJSON LineString (EPSG:32632) across the parcel.
     pub line: Option<serde_json::Value>,
+    /// For a separation by re-surveyed coordinates (sell part of the land): the GeoJSON Polygons
+    /// (EPSG:32632) of its parts, in order — the first keeps the parent's UPIN. Instead of a `line`.
+    pub shapes: Option<Vec<serde_json::Value>>,
     /// For a retirement: why (Aumentum ArchiveReason).
     pub reason: Option<String>,
 }
@@ -121,6 +124,83 @@ async fn editing_job(conn: &mut sqlx::PgConnection, id: i32) -> ApiResult<Uuid> 
         .await?
         .ok_or_else(|| AppError::NotFound(format!("job instance {id}")))?;
     cj.ok_or_else(|| AppError::Conflict("choose Work On This Job first".into()))
+}
+
+/// A separation's parts given as polygons (subdivide by re-surveyed coordinates). Each must be a
+/// valid polygon; the tiling guard then checks that they do not **overlap** each other (the same
+/// ground registered twice) and that together they **cover** the parcel (no large patch of the land
+/// left out). A margin is allowed for re-surveyed corners. Returns the parts as GeoJSON strings.
+async fn separation_parts(tx: &mut sqlx::PgConnection, parent: &str, shapes: &[serde_json::Value]) -> ApiResult<Vec<String>> {
+    let parts: Vec<String> = shapes.iter().map(|s| s.to_string()).collect();
+    let bad: Option<i64> = sqlx::query_scalar(
+        "SELECT i FROM unnest($1::text[]) WITH ORDINALITY AS u(g, i) \
+         WHERE NOT ST_IsValid(ST_SetSRID(ST_GeomFromGeoJSON(g), 32632)) \
+            OR GeometryType(ST_SetSRID(ST_GeomFromGeoJSON(g), 32632)) <> 'POLYGON' ORDER BY i LIMIT 1",
+    )
+    .bind(&parts)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| AppError::BadRequest("a part is not valid GeoJSON (expected polygons in EPSG:32632)".into()))?;
+    if let Some(i) = bad {
+        return Err(AppError::BadRequest(format!("part {i} is not a valid polygon")));
+    }
+    // Tiling guard: the largest overlap between any two parts must be drawing noise, not real land.
+    let overlap: Option<f64> = sqlx::query_scalar(
+        "SELECT ST_Area(ST_Intersection(ST_SetSRID(ST_GeomFromGeoJSON(a.g), 32632), ST_SetSRID(ST_GeomFromGeoJSON(b.g), 32632))) AS ov \
+         FROM unnest($1::text[]) WITH ORDINALITY AS a(g, ia), unnest($1::text[]) WITH ORDINALITY AS b(g, ib) \
+         WHERE ia < ib ORDER BY ov DESC NULLS LAST LIMIT 1",
+    )
+    .bind(&parts)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if overlap.unwrap_or(0.0) > 0.01 {
+        return Err(AppError::BadRequest("the parts overlap each other: the land kept and the land sold must divide the parcel with no overlap".into()));
+    }
+    // Gap guard: the parts must cover the parcel. Area of the parcel left uncovered by their union;
+    // a margin (5% of the parcel, at least 0.5 m²) is allowed for re-surveyed corners, so only a
+    // whole patch of land left out fails.
+    let (parent_area, uncovered): (f64, f64) = sqlx::query_as(
+        "SELECT ST_Area(p), ST_Area(ST_Difference(p, u)) FROM ( \
+            SELECT ST_SetSRID(ST_GeomFromGeoJSON($1), 32632) AS p, \
+                   ST_UnaryUnion(ST_Collect(ST_SetSRID(ST_GeomFromGeoJSON(g), 32632))) AS u \
+            FROM unnest($2::text[]) AS g) s",
+    )
+    .bind(parent)
+    .bind(&parts)
+    .fetch_one(&mut *tx)
+    .await?;
+    if uncovered > 0.5 && uncovered > 0.05 * parent_area {
+        return Err(AppError::BadRequest(format!(
+            "the parts leave {uncovered:.1} m² of the parcel uncovered: the land kept and the land sold must together cover it (check where they meet)"
+        )));
+    }
+    Ok(parts)
+}
+
+/// Grow the job area to cover the given shapes (and keep what it had), creating it if there is none,
+/// so a subdivision of a parcel that reaches past the job area is not blocked. Mirrors the sketch's
+/// own auto-grow (`wf::area_cover`): the envelope of the old area and the shapes, plus a margin.
+async fn cover_job_area(tx: &mut sqlx::PgConnection, id: i32, shapes: &[String], actor: &str) -> ApiResult<()> {
+    let grown: String = sqlx::query_scalar(
+        "SELECT ST_AsGeoJSON(ST_Expand(ST_Envelope(ST_Collect(g)), 25.0)) FROM ( \
+            SELECT geom AS g FROM cadastre.job_area WHERE wf_job_instance_id = $1 \
+            UNION ALL SELECT ST_SetSRID(ST_GeomFromGeoJSON(u), 32632) FROM unnest($2::text[]) AS u) s",
+    )
+    .bind(id)
+    .bind(shapes)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO cadastre.job_area (wf_job_instance_id, geom, status, created_by, updated_by) \
+         VALUES ($1, ST_SetSRID(ST_GeomFromGeoJSON($2), 32632), 'open', $3, $3) \
+         ON CONFLICT (wf_job_instance_id) DO UPDATE SET geom = EXCLUDED.geom, status = 'open', closed_at = NULL, updated_by = $3, updated_at = now()",
+    )
+    .bind(id)
+    .bind(&grown)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 /// Record a mutation in a workflow job: its new parcels become the job's drafts; the fabric
@@ -196,10 +276,14 @@ pub async fn create(
             }
             parts
         }
-        // Subdivision by reshaping (a separation with no line, e.g. part of the land was sold): two
-        // editable copies of the parcel, each reshaped to the land kept and the land sold. One keeps
+        // Subdivision by re-surveyed coordinates (a separation with no line, e.g. part of the land
+        // was sold): the parts are given as polygons — the land kept and the land sold. One keeps
         // the parent's UPIN and Registry link (keep-upin); the other takes a new UPIN at commit.
-        Some(6) => vec![parents[0].3.clone(), parents[0].3.clone()],
+        Some(6) => {
+            let shapes = req.shapes.as_ref().filter(|s| s.len() >= 2)
+                .ok_or_else(|| AppError::BadRequest("a separation needs a line across the parcel, or the coordinates of its parts".into()))?;
+            separation_parts(&mut tx, &parents[0].3, shapes).await?
+        }
         // A split always needs a line.
         Some(1) => return Err(AppError::BadRequest("a split needs a line across the parcel".into())),
         Some(2) => {
@@ -236,6 +320,14 @@ pub async fn create(
     };
     // Aumentum's rule: edits inside the job area (for a retirement, the retired parcel).
     let check: Vec<String> = if new_shapes.is_empty() { parents.iter().map(|p| p.3.clone()).collect() } else { new_shapes.clone() };
+    // A subdivision's parts come off an existing parcel that may reach past the job area; grow the
+    // job area to cover the parent and the parts first, so the boundary of the land does not block
+    // the split (the job area already grows to fit a sketch, wf::area_cover).
+    if code == Some(6) {
+        let mut cover: Vec<String> = check.clone();
+        cover.push(parents[0].3.clone());
+        cover_job_area(&mut tx, id, &cover, &actor.label).await?;
+    }
     for g in &check {
         let v: serde_json::Value = serde_json::from_str(g).unwrap_or_default();
         crate::routes::parcels::job_area_guard(&state, job_id, Some(&v)).await?;

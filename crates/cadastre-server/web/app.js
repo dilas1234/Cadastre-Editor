@@ -4864,25 +4864,44 @@ async function mutationSplit() {
   await recordMutation({ kind, upins: u, line }, (r) => `${MUTATION_LABEL[kind]} of ${u[0]} recorded: ${r.drafts.length} new parcels (drafts). They replace it when the job's parcels are committed.`);
 }
 // Subdivide a committed parcel because part of its land was sold (right-click Subdivide, or from
-// the System Check overlap). The parent is fetched as two editable draft copies (a separation with
-// no line); the officer reshapes one to the land kept — it keeps the parent's UPIN and Registry
-// link — and the other to the land sold, which takes a new UPIN. The parent is retired at commit,
-// so the plot is not registered as new land over an existing title.
+// the System Check overlap). The officer keys the re-surveyed coordinates of each part: the land
+// kept (prefilled with the parcel's current corners to edit) and the land sold. They become two
+// drafts of a separation — the land kept keeps the parent's UPIN and Registry link, the land sold
+// takes a new UPIN — and the parent is retired at commit, so the plot is not registered as new land
+// over an existing title. The job area grows to cover the parcel, and the parts may not overlap.
+function ringPolygon(points) {
+  if (!points || points.length < 3) return null;
+  const ring = points.map((p) => [p.x, p.y]);
+  const [fx, fy] = ring[0], [lx, ly] = ring[ring.length - 1];
+  if (fx !== lx || fy !== ly) ring.push([fx, fy]);
+  return { type: "Polygon", coordinates: [ring] };
+}
 async function subdivideParcel(upin) {
   const id = needWorkflowJob(); if (!id) return;
-  if (!(await uiConfirm(`Subdivide ${upin}? Part of its land was sold.\n\n${upin} is fetched as two draft copies. Reshape one (the Edit tool) to the land kept — it keeps ${upin} and its Registry link — and the other to the land sold, which gets a new UPIN. They must cover ${upin} with no overlap or gap. ${upin} is retired when the job is committed.`))) return;
+  // Prefill the land-kept box with the parcel's current corners, to edit the ones that moved.
+  let kept0 = "";
+  try { const d = await api("/api/v1/parcels/points?upin=" + encodeURIComponent(upin)); kept0 = (d.points || []).map((p) => `${fmt3(p.easting)} ${fmt3(p.northing)}`).join("\n"); } catch { /* start empty */ }
+  const keptTa = h("textarea", { rows: 7, style: "width:100%;font-family:monospace", spellcheck: "false" }); keptTa.value = kept0;
+  const soldTa = h("textarea", { rows: 7, style: "width:100%;font-family:monospace", spellcheck: "false", placeholder: "492960.0 1088830.0\n492975.0 1088828.0\n…" });
+  const body = h("div", {},
+    h("p", {}, `Subdivide ${upin}: part of its land was sold. Enter each part's re-surveyed coordinates — easting and northing in metres (UTM 32N), one "E N" per line. The two parts may not overlap.`),
+    h("p", { style: "margin-bottom:2px" }, h("b", {}, `${upin} — land kept`), ` (keeps ${upin} and its Registry link):`), keptTa,
+    h("p", { style: "margin-bottom:2px" }, h("b", {}, "Land sold"), " (becomes a new parcel, new UPIN at commit):"), soldTa);
+  const go = await uiDialog({ title: "Subdivide Parcel", message: body, kind: "info", width: 640,
+    buttons: [{ label: "Cancel", value: false, cancel: true }, { label: "Subdivide", value: true, primary: true }] });
+  if (!go) return;
+  let kept, sold;
+  try { kept = ringPolygon(parsePointsValue(keptTa.value)); sold = ringPolygon(parsePointsValue(soldTa.value)); }
+  catch (e) { await uiAlert("The coordinates could not be read: " + e.message); return; }
+  if (!kept || !sold) { await uiAlert("Enter at least three corners (E N per line) for each part."); return; }
   try {
-    const r = await api(`/api/v1/wf/jobs/${id}/mutations`, { method: "POST", body: { kind: "separate", upins: [upin] } });
-    // Keep the parent's UPIN on the first part by default (the seller's remainder); the officer can
-    // change which part keeps it in the Mutations panel after reshaping.
+    // shapes[0] is the land kept; it is created first, so drafts[0] keeps the parent's UPIN.
+    const r = await api(`/api/v1/wf/jobs/${id}/mutations`, { method: "POST", body: { kind: "separate", upins: [upin], shapes: [kept, sold] } });
     if (r.drafts && r.drafts[0]) await api(`/api/v1/wf/jobs/${id}/mutations/${r.group}/keep-upin`, { method: "PUT", body: { draft: r.drafts[0] } }).catch(() => {});
     clearSelection();
-    await afterMutation(`${upin} fetched as two drafts. Reshape each with the Edit tool (Edit Corners / point list): the part that keeps ${upin} to the land kept, the other to the land sold. Set which part keeps ${upin} in the Mutations panel, then commit.`);
+    await afterMutation(`${upin} subdivided: the land kept stays ${upin} (its re-surveyed coordinates), the land sold is a new draft (new UPIN at commit). Review in the Mutations panel, then commit.`);
     zoomToFC(state.drafts, { padding: 80 });
-  } catch (e) {
-    const m = /job area/i.test(e.message) ? `${e.message}\n\nGrow the job area to cover ${upin} first (Create / Edit Job Area), then subdivide again.` : e.message;
-    notify(m, "err");
-  }
+  } catch (e) { notify(e.message, "err"); }
 }
 async function mutationMerge() {
   const u = selectedUpins();
