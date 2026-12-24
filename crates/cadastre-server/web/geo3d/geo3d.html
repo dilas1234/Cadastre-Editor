@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Geo3D - PLAGIS</title>
+<link rel="stylesheet" href="/editor/vendor/maplibre-gl.css"/>
+<link rel="stylesheet" href="/editor/geo3d/geo3d.css"/>
+<script src="/editor/vendor/maplibre-gl.js"></script>
+<script src="/editor/vendor/proj4.js"></script>
+<script src="/editor/geo3d/formats.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/geo3d"><img src="/editor/login/plateau-logo.svg" alt=""/><span>Geo3D</span></a>
+  <div class="tools" role="toolbar" aria-label="Map tools">
+    <button type="button" id="addData" class="btn solid" title="Add GeoJSON, CSV, KML/KMZ or a zipped Shapefile">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Add data</button>
+    <input type="file" id="fileInput" multiple accept=".geojson,.json,.csv,.tsv,.txt,.kml,.kmz,.zip" hidden/>
+    <label class="sel" title="Basemap">Basemap
+      <select id="basemap">
+        <option value="imagery">Satellite (Esri)</option>
+        <option value="osm">OpenStreetMap</option>
+        <option value="plain">Plain (offline)</option>
+      </select></label>
+    <button type="button" id="homeBtn" class="btn" title="Zoom to Plateau State">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11 12 4l8 7M6 10v10h12V10"/></svg>Plateau</button>
+  </div>
+  <div class="who"><span id="me"></span><a class="btn" href="/digitising">Editor</a></div>
+</header>
+<div class="body">
+  <aside class="panel left" aria-label="Layers">
+    <div class="phead"><h2>Layers</h2><span class="muted" id="layerCount"></span></div>
+    <ul id="layers" class="layers"></ul>
+    <p class="hint">Drop files on the map to add them. Files stay in this browser.</p>
+  </aside>
+  <main class="mapwrap">
+    <div id="map"></div>
+    <div id="drop" class="drop" hidden><div>Drop GeoJSON, CSV, KML/KMZ or a zipped Shapefile</div></div>
+    <div id="busy" class="busy" hidden></div>
+  </main>
+  <aside class="panel right" id="identify" aria-label="Feature details" hidden>
+    <div class="phead"><h2>Details</h2><button type="button" class="icon" id="closeIdentify" title="Close" aria-label="Close">×</button></div>
+    <div id="identifyBody"></div>
+  </aside>
+</div>
+<footer class="status" aria-live="polite">
+  <span id="stLonLat">Move over the map</span>
+  <span id="stUtm"></span>
+  <span id="stZoom"></span>
+  <span id="stMsg" class="msg"></span>
+</footer>
+<dialog id="crsDialog">
+  <form method="dialog">
+    <h3 id="crsTitle">Coordinate system</h3>
+    <p id="crsText" class="muted"></p>
+    <div id="xyPick" class="row" hidden>
+      <label>X / Easting column<select id="xCol"></select></label>
+      <label>Y / Northing column<select id="yCol"></select></label>
+    </div>
+    <label>The file's coordinates are in<select id="crsSel"></select></label>
+    <div class="row end"><button value="cancel" class="btn">Cancel</button><button value="ok" class="btn solid">Add layer</button></div>
+  </form>
+</dialog>
+<script src="/editor/geo3d/geo3d.js"></script>
+</body>
+</html>

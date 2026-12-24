@@ -71,6 +71,8 @@ pub fn router(state: AppState) -> Router {
         }))
         .route("/sys-editor", get(editor::index))
         .route("/user-management", get(|| async { editor::serve("users/users.html") }))
+        // Geo3D: the GIS workspace (layers, files added in the browser, basemaps; 3D next).
+        .route("/geo3d", get(|| async { editor::serve("geo3d/geo3d.html") }))
         .route("/digitising", get(editor::index))
         .route("/title-deed", get(editor::index))
         .route("/reporting", get(editor::index))
