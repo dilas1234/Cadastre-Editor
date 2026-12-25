@@ -11,45 +11,80 @@
 <script src="/editor/geo3d/formats.js"></script>
 </head>
 <body>
-<header class="top">
-  <a class="brand" href="/geo3d"><img src="/editor/login/plateau-logo.svg" alt=""/><span>Geo3D</span></a>
-  <div class="tools" role="toolbar" aria-label="Map tools">
-    <button type="button" id="addData" class="btn solid" title="Add GeoJSON, CSV, KML/KMZ or a zipped Shapefile">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Add data</button>
-    <input type="file" id="fileInput" multiple accept=".geojson,.json,.csv,.tsv,.txt,.kml,.kmz,.zip" hidden/>
-    <label class="sel" title="Basemap">Basemap
-      <select id="basemap">
-        <option value="imagery">Satellite (Esri)</option>
-        <option value="osm">OpenStreetMap</option>
-        <option value="plain">Plain (offline)</option>
-      </select></label>
-    <button type="button" id="homeBtn" class="btn" title="Zoom to Plateau State">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11 12 4l8 7M6 10v10h12V10"/></svg>Plateau</button>
-  </div>
-  <div class="who"><span id="me"></span><a class="btn" href="/digitising">Editor</a></div>
+<header class="menubar">
+  <a class="brand" href="/geo3d" title="Geo3D"><img src="/editor/login/plateau-logo.svg" alt=""/><span>Geo3D</span></a>
+  <nav id="menus" class="menus" aria-label="Main menu"></nav>
+  <span class="grow"></span>
+  <span id="projectName" class="project">Plateau cadastre</span>
+  <span id="me" class="me"></span>
 </header>
 <div class="body">
-  <aside class="panel left" aria-label="Layers">
-    <div class="phead"><h2>Layers</h2><span class="muted" id="layerCount"></span></div>
-    <ul id="layers" class="layers"></ul>
-    <p class="hint">Drop files on the map to add them. Files stay in this browser.</p>
+  <nav class="rail" aria-label="Left panels">
+    <button type="button" class="railbtn" data-left="browser" title="Browser: data you can add"><i data-icon="folder"></i><span>Browser</span></button>
+    <button type="button" class="railbtn on" data-left="layers" title="Layers"><i data-icon="layers"></i><span>Layers</span></button>
+  </nav>
+  <aside class="panel left" id="leftPanel">
+    <section id="layersView" class="view">
+      <div class="phead"><h2>Layers</h2>
+        <div class="picons">
+          <button type="button" class="ib" id="lpAdd" title="Add data (Ctrl+O)"><i data-icon="plus"></i></button>
+          <button type="button" class="ib" id="lpShowAll" title="Show all layers"><i data-icon="eye"></i></button>
+          <button type="button" class="ib" id="lpHideAll" title="Hide all layers"><i data-icon="eyeOff"></i></button>
+          <button type="button" class="ib" id="lpCollapse" title="Hide this panel"><i data-icon="panelLeft"></i></button>
+        </div>
+      </div>
+      <ul id="layers" class="layers"></ul>
+    </section>
+    <section id="browserView" class="view" hidden>
+      <div class="phead"><h2>Browser</h2></div>
+      <div id="browser" class="browser"></div>
+    </section>
+    <div class="search">
+      <i data-icon="search"></i>
+      <input id="search" type="search" placeholder="Search UPIN, beacon, or lat, lon…" autocomplete="off" aria-label="Search"/>
+      <div id="searchResults" class="results" hidden></div>
+    </div>
   </aside>
   <main class="mapwrap">
     <div id="map"></div>
-    <div id="drop" class="drop" hidden><div>Drop GeoJSON, CSV, KML/KMZ or a zipped Shapefile</div></div>
+    <button type="button" id="dimBtn" class="mapbtn tl" title="Switch to 3D view"><i data-icon="cube"></i></button>
+    <div class="ctrls tr">
+      <button type="button" id="fsBtn" class="mapbtn" title="Fullscreen"><i data-icon="fullscreen"></i></button>
+      <button type="button" id="northBtn" class="mapbtn" title="North up (N)"><i data-icon="compass"></i></button>
+      <button type="button" id="baseBtn" class="mapbtn" title="Basemap"><i data-icon="stack"></i></button>
+      <div id="basePop" class="pop" hidden></div>
+    </div>
+    <section id="legend" class="card legend">
+      <button type="button" class="cardhead" id="legendHead" aria-expanded="true"><i data-icon="chevron"></i>Legend</button>
+      <div id="legendBody" class="cardbody"></div>
+    </section>
+    <section id="details" class="card details" hidden>
+      <div class="cardhead"><span>Details</span><button type="button" class="ib" id="closeDetails" title="Close"><i data-icon="x"></i></button></div>
+      <div id="detailsBody" class="cardbody"></div>
+    </section>
+    <div id="drop" class="drop" hidden><div><i data-icon="upload"></i>Drop GeoJSON, CSV, KML/KMZ or a zipped Shapefile</div></div>
     <div id="busy" class="busy" hidden></div>
   </main>
-  <aside class="panel right" id="identify" aria-label="Feature details" hidden>
-    <div class="phead"><h2>Details</h2><button type="button" class="icon" id="closeIdentify" title="Close" aria-label="Close">×</button></div>
-    <div id="identifyBody"></div>
+  <aside class="panel right" id="stylePanel" hidden>
+    <div class="phead"><h2 id="styleTitle">Style</h2><button type="button" class="ib" id="closeStyle" title="Hide style panel"><i data-icon="panelRight"></i></button></div>
+    <div id="styleBody" class="stylebody"></div>
+    <p class="pfoot">Changes apply to the map at once.</p>
   </aside>
+  <nav class="rail" aria-label="Right panels">
+    <button type="button" class="railbtn" id="styleRail" title="Style"><i data-icon="sliders"></i><span>Style</span></button>
+  </nav>
 </div>
 <footer class="status" aria-live="polite">
-  <span id="stLonLat">Move over the map</span>
-  <span id="stUtm"></span>
-  <span id="stZoom"></span>
-  <span id="stMsg" class="msg"></span>
+  <button type="button" id="stCoords" class="st" title="Click to change the coordinate format">Coords: —</button>
+  <span id="stZoom" class="st"></span>
+  <span id="stBearing" class="st"></span>
+  <span id="stPitch" class="st"></span>
+  <span id="stBbox" class="st"></span>
+  <span class="grow"></span>
+  <span id="stMsg" class="st msg"></span>
+  <button type="button" id="stDiag" class="st" title="Problems this session"><i data-icon="bug"></i><span>Diagnostics: 0</span></button>
 </footer>
+<input type="file" id="fileInput" multiple accept=".geojson,.json,.csv,.tsv,.txt,.kml,.kmz,.zip" hidden/>
 <dialog id="crsDialog">
   <form method="dialog">
     <h3 id="crsTitle">Coordinate system</h3>
@@ -60,6 +95,13 @@
     </div>
     <label>The file's coordinates are in<select id="crsSel"></select></label>
     <div class="row end"><button value="cancel" class="btn">Cancel</button><button value="ok" class="btn solid">Add layer</button></div>
+  </form>
+</dialog>
+<dialog id="msgDialog">
+  <form method="dialog">
+    <h3 id="msgTitle"></h3>
+    <div id="msgBody"></div>
+    <div class="row end" id="msgButtons"></div>
   </form>
 </dialog>
 <script src="/editor/geo3d/geo3d.js"></script>

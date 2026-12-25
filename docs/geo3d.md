@@ -12,6 +12,25 @@ each milestone is merged.
 
 ## Milestone 1: 2D workspace (built 25 Dec 2026)
 
+**Layout** (restyled 25 Dec 2026, modelled on GeoLibre's screens). The page is dark, with:
+
+- a menu bar: Project, Edit, View, Add Data, Processing, Controls, Plugins, Settings, Help. Planned
+  items show greyed out.
+- a left rail that switches between **Layers** and **Browser** (server data, files, URL,
+  basemaps), with a search box below.
+- layer cards: drag handle, eye, swatch, name, type tag, opacity slider, and up/down/zoom/style/
+  more/info/remove buttons. The basemap and background are the last two cards.
+- a right **Style** panel for the selected layer. For the basemap it offers brightness,
+  saturation, contrast and hue.
+- map buttons for 2D/3D tilt, fullscreen, north up and basemap; a legend card; a details card.
+- a status bar with coordinates (decimal degrees, DMS, UTM 32N or Minna Mid Belt; click to switch),
+  zoom, bearing, pitch, view extent, and a diagnostics count.
+- keyboard shortcuts: N (north up), U (top-down), 3 (3D tilt), R (Plateau extent), Ctrl+O (add
+  files), Del (remove layer), Esc (close), ? (list).
+
+The search box takes "lat, lon" or "easting northing" (UTM 32N). It also searches the loaded
+layers' attributes and the server's parcel (UPIN) and beacon search, and highlights the result.
+
 - **Layers panel.** Parcels (`/api/v1/parcels.geojson`, from zoom 12, status choice) and beacons
   (`/api/v1/beacons.geojson`, from zoom 15) load for the current view, up to 5,000 features each.
   For each layer you can show or hide it, change its colour, fill opacity and label field, move it
