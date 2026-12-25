@@ -6,12 +6,16 @@ All of it is our own build at `/geo3d`, on branch `geo3dlibre`. Items are ordere
 
 ## 1. Workspace and interface
 - [x] Layers panel, map, details panel, status bar, basemap switch, file drop
+- [x] Dark layout: menu bar, Layers/Browser rail, layer cards, Style panel, legend, map buttons (commit 6d0015c)
 - [ ] Command palette (Ctrl+K): find tools, layers, a UPIN/plot/beacon, and places
-- [ ] Keyboard shortcuts (N north up, R reset, Delete layer, ? cheat sheet) and undo/redo for layer and style changes
-- [ ] Layer groups (nested, group visibility/opacity), rename layer, copy/paste a style
+- [x] Keyboard shortcuts (N, U, 3, R, Ctrl+O, Del, Esc, ? cheat sheet)
+- [ ] Undo/redo for layer and style changes
+- [x] Rename layer, drag to reorder, layer info
+- [ ] Layer groups (nested, group visibility/opacity), copy/paste a style
 - [ ] Right-click menu: copy coordinate (WGS84/UTM 32N/Minna), quick buffer, open in Google Maps
-- [ ] Status bar: DMS/UTM/Minna readout cycle, click to type a coordinate, bearing and pitch
-- [ ] Search box: coordinate, UPIN, parcel/property number, beacon number (reuse the server's parcel search)
+- [x] Status bar: degrees/DMS/UTM/Minna readout cycle, zoom, bearing, pitch, extent, diagnostics
+- [ ] Status bar: click to type a coordinate
+- [x] Search box: lat/lon, UTM easting/northing, UPIN, beacon number, loaded layers' attributes
 
 ## 2. Basemaps and map controls
 - [x] Esri satellite, OpenStreetMap, plain offline basemap
